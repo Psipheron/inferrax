@@ -147,6 +147,7 @@ static void report(char *error, size_t capacity, NSString *message) {
 @interface EmlxPrivPool : NSObject {
 @public
     NSMutableArray<id<MTLBuffer>> *bufs;
+    size_t bytes;
 }
 @end
 @implementation EmlxPrivPool
@@ -317,6 +318,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
         linear->has_native_nax = native_nax;
         linear->priv_pool = [EmlxPrivPool new];
         linear->priv_pool->bufs = [NSMutableArray array];
+        linear->priv_pool->bytes = 0;
         NSString *source = [NSString stringWithUTF8String:shader_source];
         MTLCompileOptions *options = [MTLCompileOptions new];
         if (!linear->queue || !source || !options) {
@@ -1832,6 +1834,7 @@ static id<MTLBuffer> pool_take(EmlxLinear *linear, size_t bytes) {
                 if (b.length == bytes) {
                     recycled = b;
                     [arr removeObjectAtIndex:i - 1];
+                    linear->priv_pool->bytes -= b.length;
                     break;
                 }
             }
@@ -1863,8 +1866,12 @@ void emlx_pool_recycle(void *pool_handle, void *memory) {
         EmlxPrivPool *pool = (__bridge EmlxPrivPool *)pool_handle;
         bool kept = false;
         @synchronized(pool) {
-            if (pool->bufs.count < 160) {
+            // Bound pooled memory; exact-size reuse only, so an unbounded pool
+            // accumulates multi-GiB KV buffers across requests of varying lengths.
+            const size_t cap = (size_t)2 << 30;
+            if (pool->bufs.count < 32 && buf.length <= cap && pool->bytes <= cap - buf.length) {
                 [pool->bufs addObject:buf];
+                pool->bytes += buf.length;
                 kept = true;
             }
         }
