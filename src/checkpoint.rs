@@ -270,9 +270,10 @@ impl Checkpoint {
             if !meta.is_file() || meta.len() < 8 {
                 return Err(format!("not a regular SafeTensors file: {file}"));
             }
-            // SAFETY: immutable model shards, mapped privately read-only. The map
+            // SAFETY: immutable model shards, mapped shared read-only so clean
+            // file-cache pages can be invalidated after GPU packing. The map
             // is retained for every range, and no raw view escapes Checkpoint.
-            let mmap = unsafe { MmapOptions::new().map_copy_read_only(&source) }
+            let mmap = unsafe { MmapOptions::new().map(&source) }
                 .map_err(|e| format!("mapping {file}: {e}"))?;
             let tensors = SafeTensors::deserialize(&mmap).map_err(|e| format!("{file}: {e}"))?;
             for (name, tensor) in tensors.tensors() {
@@ -323,7 +324,7 @@ impl Checkpoint {
                         .map_err(|e| format!("{}/dspark.safetensors: {e}", dspark_dir))?;
                     if meta.is_file() && meta.len() >= 8 {
                         // SAFETY: immutable sidecar shard mapped privately read-only for Checkpoint lifetime.
-                        let mmap = unsafe { MmapOptions::new().map_copy_read_only(&source) }
+                        let mmap = unsafe { MmapOptions::new().map(&source) }
                             .map_err(|e| format!("mapping {}/dspark.safetensors: {e}", dspark_dir))?;
                         let tensors = SafeTensors::deserialize(&mmap)
                             .map_err(|e| format!("{}/dspark.safetensors: {e}", dspark_dir))?;
@@ -1076,6 +1077,26 @@ impl Checkpoint {
 
     pub(crate) fn shared_budget(&self) -> usize {
         self.shared_budget
+    }
+
+    /// Drop clean file-backed pages of the mapped model shards without unmapping
+    /// them. Weights already packed into Metal shared buffers are unaffected;
+    /// any remaining mmap-backed tensor faults back from disk on next use.
+    pub fn release_file_cache(&self) {
+        #[cfg(unix)]
+        unsafe extern "C" {
+            fn msync(addr: *mut std::ffi::c_void, len: usize, flags: i32) -> i32;
+        }
+        for mmap in &self.shards {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                msync(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), 0x0002);
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            unsafe {
+                msync(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), 2);
+            }
+        }
     }
 
     pub(crate) fn entry_id(&self, name: &str) -> Option<usize> {

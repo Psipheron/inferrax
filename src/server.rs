@@ -4508,6 +4508,12 @@ impl Server {
                 let mut prewarm_cursor = (0usize, 0usize);
                 loop {
                     let cmds = if sched.is_empty() && prewarm_planes.is_empty() {
+                        // Idle: packed weights live in Metal buffers; drop clean
+                        // mmap file-cache pages so they don't sit in Cached Files.
+                        model.release_file_cache();
+                        if let Some(d) = draft.as_ref() {
+                            d.release_file_cache();
+                        }
                         q_thread.wait_and_drain()
                     } else {
                         q_thread.drain_nonblocking()

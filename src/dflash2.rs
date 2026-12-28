@@ -429,6 +429,13 @@ enum CodebookStorage {
     },
 }
 
+impl DFlash2 {
+    /// Release clean file-cache pages of the draft checkpoint's mmap'd shards.
+    pub fn release_file_cache(&self) {
+        self.draft_ckpt.release_file_cache();
+    }
+}
+
 /// Shared, immutable DFlash2 / DFlash1 draft model bound to a target checkpoint's GPU context.
 pub struct DFlash2 {
     handle: NonNull<c_void>,
