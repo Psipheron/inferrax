@@ -4025,9 +4025,38 @@ struct SharedState {
     active_single_prefill: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
     /// True iff the listening socket is bound strictly to a loopback address (`127.0.0.1` / `::1`).
     bound_loopback: bool,
+    /// Number of active normal (non-priority) inference requests.
+    normal_active: Mutex<usize>,
+    normal_cv: Condvar,
+}
+
+/// RAII guard for a normal-client slot. Priority clients skip this gate,
+/// leaving the reserved batch slots always available to the conductor.
+struct NormalSlot<'a>(&'a SharedState);
+
+impl Drop for NormalSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.normal_active.lock() {
+            *active = active.saturating_sub(1);
+            self.0.normal_cv.notify_one();
+        }
+    }
 }
 
 impl SharedState {
+    /// Normal clients are serialized to a single active request so the
+    /// remaining `max_sequences - 1` batch slots are reserved for priority
+    /// requests (Trout's conductor/classifier).
+    fn acquire_normal_slot(&self) -> NormalSlot<'_> {
+        let limit = 1usize;
+        let mut active = self.normal_active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= limit {
+            active = self.normal_cv.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        NormalSlot(self)
+    }
+
     fn next_id(&self) -> u64 {
         self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -4769,6 +4798,8 @@ impl Server {
             kv_store,
             active_single_prefill: shared_prefill_cancel,
             bound_loopback: addr.ip().is_loopback(),
+            normal_active: Mutex::new(0),
+            normal_cv: Condvar::new(),
         });
 
         Ok(Self {
@@ -4969,6 +5000,9 @@ struct HttpRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+    /// True when the client sent `X-Inferrax-Priority: high` (e.g. Trout's
+    /// conductor). Priority requests bypass the normal-client slot limit.
+    priority: bool,
 }
 
 enum HttpReadErr {
@@ -5032,6 +5066,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut expect_continue = false;
+    let mut priority = false;
 
     loop {
         let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
@@ -5076,6 +5111,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
                     if val.eq_ignore_ascii_case("100-continue") {
                         expect_continue = true;
                     }
+                }
+                "x-inferrax-priority" => {
+                    priority = matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "high" | "conductor" | "priority" | "1" | "true"
+                    );
                 }
                 _ => {}
             }
@@ -5168,7 +5209,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
         })?;
     }
 
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest { method, path, body, priority })
 }
 
 fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
@@ -5563,15 +5604,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
             write_json_response(&mut stream, 200, "OK", &model_card_json(&state, id));
         }
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
+            let _slot = (!req.priority).then(|| state.acquire_normal_slot());
             handle_openai_chat(&mut stream, &req.body, &state);
         }
         ("POST", "/v1/responses") | ("POST", "/responses") => {
+            let _slot = (!req.priority).then(|| state.acquire_normal_slot());
             handle_openai_responses(&mut stream, &req.body, &state);
         }
         ("POST", "/v1/completions") | ("POST", "/completions") => {
+            let _slot = (!req.priority).then(|| state.acquire_normal_slot());
             handle_openai_completions(&mut stream, &req.body, &state);
         }
         ("POST", "/v1/messages") | ("POST", "/messages") => {
+            let _slot = (!req.priority).then(|| state.acquire_normal_slot());
             handle_anthropic_messages(&mut stream, &req.body, &state);
         }
         ("POST", "/v1/messages/count_tokens") | ("POST", "/messages/count_tokens") => {
