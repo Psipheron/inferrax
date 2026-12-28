@@ -51,7 +51,7 @@ struct Q35RunConfig {
     conv_kernel: u32,
     linear_sigmoid_gate: u32,
     base_pos: u32,
-    kv_fp16: u32,
+    kv_gate: u32,
     eps: f32,
     norm_offset: f32,
     rope_theta: f32,
@@ -513,7 +513,11 @@ impl GpuQwen35 {
                 conv_kernel: self.conv_kernel as u32,
                 linear_sigmoid_gate: u32::from(self.linear_sigmoid_gate),
                 base_pos: slab_start as u32,
-                kv_fp16: u32::from(c.kv_fp16()),
+                kv_gate: match c.kv_cache() {
+                    crate::KvCacheMode::Fp32 => 1,
+                    crate::KvCacheMode::Fp16 => 2,
+                    crate::KvCacheMode::Int8 => 3,
+                },
                 eps: self.eps,
                 norm_offset: self.norm_offset,
                 rope_theta: self.rope_theta,
@@ -829,8 +833,20 @@ impl GpuQwen35 {
 
     /// Bytes per token row in a full-attention GQA KV buffer.
     fn gqa_token_bytes(&self, c: &Checkpoint) -> Option<usize> {
-        let elem = if c.kv_fp16() { 2 } else { 4 };
-        2usize.checked_mul(self.nk)?.checked_mul(self.head_dim)?.checked_mul(elem)
+        match c.kv_cache() {
+            crate::KvCacheMode::Int8 => {
+                // Packed INT8 KV layout: K/V int8 bytes + per-head f16 scales, 16B aligned.
+                let raw = 2usize
+                    .checked_mul(self.nk)?
+                    .checked_mul(self.head_dim)?
+                    .checked_add(4usize.checked_mul(self.nk)?)?;
+                Some((raw + 15) & !15)
+            }
+            mode => {
+                let elem = if mode == crate::KvCacheMode::Fp16 { 2 } else { 4 };
+                2usize.checked_mul(self.nk)?.checked_mul(self.head_dim)?.checked_mul(elem)
+            }
+        }
     }
 }
 

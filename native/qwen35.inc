@@ -134,7 +134,7 @@ typedef struct {
     uint32_t hidden, inter, vocab;
     uint32_t nq, nk, head_dim, rotary;
     uint32_t linear_nk, linear_nv, linear_dk, linear_dv, conv_kernel, linear_sigmoid_gate;
-    uint32_t base_pos, kv_fp16;
+    uint32_t base_pos, kv_gate;
     float eps, norm_offset, rope_theta;
     // Optional Prism Hadamard sign table (signs_buf == NULL disables Hadamard):
     void *signs_buf;
@@ -830,7 +830,7 @@ bool emlx_qwen35_forward(void *handle,
                                            cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
                                            cfg->eps, 1.0f, 0.0f, 0}
                         : (AttentionShape){cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
-                                           0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
+                                           0u, cfg->kv_gate, cfg->rotary,
                                            (uint32_t)(cfg->base_pos + count - 1u),
                                            cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                     memories[l] = attention_memory_mtl4(linear, m4, enc4, &did_blit, old, as);
@@ -863,7 +863,7 @@ bool emlx_qwen35_forward(void *handle,
                                        cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
                                        cfg->eps, 1.0f, 0.0f, 0}
                     : (AttentionShape){cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
-                                       0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
+                                       0u, cfg->kv_gate, cfg->rotary,
                                        (uint32_t)(cfg->base_pos + count - 1u),
                                        cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                 memories[l] = attention_memory_batched(linear, command, &blit, old, as);
@@ -1059,7 +1059,7 @@ bool emlx_qwen35_forward(void *handle,
                 q35_barrier_all(encoder, a);
 
                 // 2b. GQA prepare + NAX FlashAttention (prefill) or FlashAttention (decode)
-                if (use_nax && cfg->kv_fp16 && p->prefill_gqa_flash_nax &&
+                if (use_nax && cfg->kv_gate == 2u && p->prefill_gqa_flash_nax &&
                     cfg->head_dim % 64u == 0u && cfg->head_dim <= 256u) {
                     uint32_t q_grp = 1u;
                     size_t padded_rows = ((count + 63u) / 64u) * 64u;
@@ -1098,7 +1098,7 @@ bool emlx_qwen35_forward(void *handle,
                     for (size_t t0 = 0; t0 < count; t0 += 16u) {
                         size_t span = MIN((size_t)16u, count - t0);
                         AttentionShape as = {cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
-                                             0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
+                                             0u, cfg->kv_gate, cfg->rotary,
                                              (uint32_t)(cfg->base_pos + t0),
                                              cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                         Q35AttnWindow win = {(uint32_t)span, 0u, 0u, 0u, 0u, 0u};
@@ -1122,7 +1122,7 @@ bool emlx_qwen35_forward(void *handle,
                     q35_barrier2(encoder, memories[l], a->qkv);
 
                     AttentionShape as = {cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
-                                         0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
+                                         0u, cfg->kv_gate, cfg->rotary,
                                          cfg->base_pos,
                                          cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                     [encoder setComputePipelineState:linear->pipelines[GqaFlash]];
