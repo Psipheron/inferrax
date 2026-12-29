@@ -4283,11 +4283,15 @@ impl Drop for NormalSlot<'_> {
 }
 
 impl SharedState {
-    /// Normal clients are serialized to a single active request so the
-    /// remaining `max_sequences - 1` batch slots are reserved for priority
-    /// requests (Trout's conductor/classifier).
+    /// Normal clients are serialized to a single active request when the server
+    /// has spare batch slots to reserve for priority requests (Trout's conductor).
+    /// Small `--cc 2` servers (e.g. Laguna) allow both slots to normal traffic.
     fn acquire_normal_slot(&self) -> NormalSlot<'_> {
-        let limit = 1usize;
+        let limit = if self.config.max_sequences <= 2 {
+            self.config.max_sequences.max(1)
+        } else {
+            1
+        };
         let mut active = self.normal_active.lock().unwrap_or_else(|e| e.into_inner());
         while *active >= limit {
             active = self.normal_cv.wait(active).unwrap_or_else(|e| e.into_inner());
