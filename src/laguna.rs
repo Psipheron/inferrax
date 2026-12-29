@@ -16,6 +16,9 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 const PREFILL_CHUNK: usize = 128;
+const MAX_VERIFY_ROWS: usize = 16;
+const MAX_CAPTURE_LAYERS: usize = 8;
+const DFLASH_CAPTURE_TAIL: usize = 2048;
 // Scale routed MoE intermediate activations down before storing them in FP16
 // (`mid`); the down projection is linear, so its slot output is scaled back up.
 // Expert 161 in layer 38 produces SwiGLU activations > 6e5 on BOS token 0.
@@ -305,6 +308,7 @@ struct Scratch {
     logits: OpsBuffer,
     win_ids: OpsBuffer,
     win_vals: OpsBuffer,
+    taps: OpsBuffer,
 }
 
 impl Scratch {
@@ -356,8 +360,9 @@ impl Scratch {
             part_o: OpsBuffer::new(gpu, 16 * max_nq * 64 * cfg.hd * 4, false)?,
             head_in: OpsBuffer::new(gpu, h * 4, false)?,
             logits,
-            win_ids: OpsBuffer::new(gpu, ((cfg.vocab + 511) / 512) * 4, true)?,
-            win_vals: OpsBuffer::new(gpu, ((cfg.vocab + 511) / 512) * 4, true)?,
+            win_ids: OpsBuffer::new(gpu, MAX_VERIFY_ROWS * ((cfg.vocab + 511) / 512) * 4, true)?,
+            win_vals: OpsBuffer::new(gpu, MAX_VERIFY_ROWS * ((cfg.vocab + 511) / 512) * 4, true)?,
+            taps: OpsBuffer::new(gpu, cap * MAX_CAPTURE_LAYERS * h * 4, true)?,
         })
     }
 }
@@ -433,6 +438,13 @@ fn build_expert_planes(
     }
     let base_addr = buf.gpu_address();
     Ok((buf, base_addr))
+}
+
+#[derive(Clone, Copy)]
+enum ChunkMode {
+    Advance,
+    EmitLast { need_logits: bool, emit_greedy: bool },
+    VerifyAll,
 }
 
 struct LagunaExperts {
@@ -662,6 +674,20 @@ impl Laguna {
         need_logits: bool,
         emit_greedy: bool,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
+        let (logits, winners, _) =
+            self.forward_tokens_capturing(c, tokens, start_pos, need_logits, emit_greedy, None)?;
+        Ok((logits, winners.first().copied()))
+    }
+
+    pub(crate) fn forward_tokens_capturing(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        start_pos: usize,
+        need_logits: bool,
+        emit_greedy: bool,
+        capture_layers: Option<&[usize]>,
+    ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
         if tokens.is_empty() {
             return Err("empty laguna token slice".into());
         }
@@ -677,30 +703,47 @@ impl Laguna {
         if let Some(tok) = tokens.iter().find(|&&t| t as usize >= self.cfg.vocab) {
             return Err(format!("token {tok} outside vocab {}", self.cfg.vocab));
         }
-        // Grow global KV caches once for the entire prompt.
-        for (li, layer) in self.layers.iter().enumerate() {
-            if !layer.is_sliding {
-                self.kv[li].ensure_cap(gpu, start_pos + total, start_pos)?;
-            }
-        }
+        self.ensure_kv_for(gpu, start_pos + total, start_pos)?;
+        let capture_layers = capture_layers.filter(|cl| !cl.is_empty());
+        let cap_start = if capture_layers.is_some() {
+            total.saturating_sub(DFLASH_CAPTURE_TAIL)
+        } else {
+            total
+        };
+        let mut all_captured = Vec::new();
         let mut last_logits = Vec::new();
-        let mut last_tok = None;
+        let mut last_winners = Vec::new();
         let mut offset = 0usize;
         while offset < total {
             let count = (total - offset).min(PREFILL_CHUNK);
             let is_last = offset + count == total;
             let chunk = &tokens[offset..offset + count];
             let chunk_pos = start_pos + offset;
-            let want_logits = is_last && need_logits;
-            let want_greedy = is_last && emit_greedy;
-            let (logits, tok) = self.run_chunk(c, gpu, chunk, chunk_pos, want_logits, want_greedy)?;
+            let mode = if is_last && need_logits {
+                ChunkMode::EmitLast { need_logits: true, emit_greedy }
+            } else if is_last && emit_greedy {
+                ChunkMode::EmitLast { need_logits: false, emit_greedy: true }
+            } else {
+                ChunkMode::Advance
+            };
+            let (cap_arg, cap_skip) = match capture_layers {
+                Some(cl) if offset + count > cap_start => {
+                    (Some(cl), cap_start.saturating_sub(offset))
+                }
+                _ => (None, count),
+            };
+            let (logits, winners, mut captured) =
+                self.run_chunk(c, gpu, chunk, chunk_pos, mode, cap_arg, cap_skip)?;
+            if !captured.is_empty() {
+                all_captured.append(&mut captured);
+            }
             if is_last {
                 last_logits = logits;
-                last_tok = tok;
+                last_winners = winners;
             }
             offset += count;
         }
-        Ok((last_logits, last_tok))
+        Ok((last_logits, last_winners, all_captured))
     }
 
     pub(crate) fn advance_tokens(
@@ -713,21 +756,92 @@ impl Laguna {
         Ok(())
     }
 
+    pub(crate) fn can_verify(&self) -> bool { true }
+
+    /// Linear speculative verification (`1..=16` tokens) with zero rollback replay:
+    /// position-indexed KV slots beyond the accepted prefix are simply overwritten
+    /// by subsequent writes (sliding ring capacity > window + verify window).
+    pub(crate) fn verify_greedy_capturing(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        start_pos: usize,
+        capture_layers: Option<&[usize]>,
+    ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
+        if tokens.is_empty() || tokens.len() > MAX_VERIFY_ROWS {
+            return Err(format!(
+                "laguna verify window {} out of 1..={MAX_VERIFY_ROWS}",
+                tokens.len()
+            ));
+        }
+        if start_pos + tokens.len() > self.limit {
+            return Err(format!(
+                "laguna verify length {} exceeds limit {}",
+                start_pos + tokens.len(),
+                self.limit
+            ));
+        }
+        let gpu = c.gpu()?;
+        self.ensure_kv_for(gpu, start_pos + tokens.len(), start_pos)?;
+        let capture_layers = capture_layers.filter(|cl| !cl.is_empty());
+        let (_, mut ids, mut captured) = self.run_chunk(
+            c,
+            gpu,
+            tokens,
+            start_pos,
+            ChunkMode::VerifyAll,
+            capture_layers,
+            0,
+        )?;
+        if ids.len() != tokens.len() {
+            return Err("laguna verify row count mismatch".into());
+        }
+        let accepted = ids
+            .iter()
+            .zip(&tokens[1..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        let keep = accepted + 1;
+        ids.truncate(keep);
+        if capture_layers.is_some() {
+            captured.truncate(keep);
+        }
+        Ok((ids, 0, captured))
+    }
+
+    fn ensure_kv_for(&mut self, gpu: &Linear, need_pos: usize, used_pos: usize) -> Result<(), String> {
+        for (li, layer) in self.layers.iter().enumerate() {
+            if !layer.is_sliding {
+                self.kv[li].ensure_cap(gpu, need_pos, used_pos)?;
+            }
+        }
+        Ok(())
+    }
+
     fn run_chunk(
         &mut self,
         c: &Checkpoint,
         gpu: &Linear,
         tokens: &[u32],
         base_pos: usize,
-        need_logits: bool,
-        emit_greedy: bool,
-    ) -> Result<(Vec<f32>, Option<u32>), String> {
+        mode: ChunkMode,
+        capture_layers: Option<&[usize]>,
+        capture_skip: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
         let count = tokens.len();
         if count == 0 || count > self.scratch.cap {
             return Err("laguna invalid chunk size".into());
         }
         let h = self.cfg.hidden;
         let eps = self.cfg.eps;
+        let want_logits = matches!(mode, ChunkMode::EmitLast { need_logits: true, .. });
+        let want_greedy_last = matches!(mode, ChunkMode::EmitLast { emit_greedy: true, .. });
+        let verify_all = matches!(mode, ChunkMode::VerifyAll);
+        let n_taps = capture_layers.map_or(0, |cl| cl.len());
+        if n_taps > MAX_CAPTURE_LAYERS {
+            return Err(format!("laguna capture layers {n_taps} exceed max {MAX_CAPTURE_LAYERS}"));
+        }
+        let taps_buf = self.scratch.taps.as_buf();
         // Embed on CPU into the shared x_cur buffer.
         self.emb_scratch.clear();
         self.emb_scratch.reserve(count * h);
@@ -1090,6 +1204,12 @@ impl Laguna {
                 shared_out
             };
 
+            let tap_idx = capture_layers.and_then(|cl| cl.iter().position(|&l| l == li));
+            let (tap_dst, tap_stride, tap_offset, tap_flag) = if let Some(ti) = tap_idx {
+                (Some(taps_buf), (n_taps * h) as u32, (ti * h) as u32, 4u32)
+            } else {
+                (None, 0u32, 0u32, 0u32)
+            };
             if li + 1 < self.cfg.num_layers {
                 let next_norm = self.layers[li + 1].input_norm.as_buf();
                 tape.post_pre_norm_xh(
@@ -1100,20 +1220,20 @@ impl Laguna {
                     Some(x_h),
                     Some(x_sum),
                     Some(x_norm),
-                    None,
+                    tap_dst,
                     OpsPostPreNormXhParams {
                         count: count as u32,
                         dim: h as u32,
-                        flags: next_flags,
-                        tap_stride: 0,
-                        tap_offset: 0,
+                        flags: next_flags | tap_flag,
+                        tap_stride,
+                        tap_offset,
                         post_eps: eps,
                         pre_eps: eps,
                         pad0: 0,
                     },
                 );
             } else {
-                // Final residual add; final RMSNorm runs on the last token after the loop.
+                // Final residual add (plus optional DFlash tap capture).
                 tape.post_pre_norm_xh(
                     Some(mlp_res),
                     x_cur,
@@ -1122,13 +1242,13 @@ impl Laguna {
                     None,
                     None,
                     None,
-                    None,
+                    tap_dst,
                     OpsPostPreNormXhParams {
                         count: count as u32,
                         dim: h as u32,
-                        flags: 2,
-                        tap_stride: 0,
-                        tap_offset: 0,
+                        flags: 2 | tap_flag,
+                        tap_stride,
+                        tap_offset,
                         post_eps: eps,
                         pre_eps: eps,
                         pad0: 0,
@@ -1136,57 +1256,126 @@ impl Laguna {
                 );
             }
         }
-        // Final norm + lm_head on the last token only.
-        let head_in = self.scratch.head_in.as_buf();
-        tape.rms_norm(
-            x_cur.at((count - 1) * h * 4),
-            None,
-            Some(self.final_norm.as_buf()),
-            head_in,
-            1,
-            h,
-            eps,
-            0.0,
-        );
-        tape.prep_half_sum(head_in, x_h, x_sum, 1, h);
         let logits_buf = self.scratch.logits.as_buf();
-        let fused_greedy = emit_greedy && !need_logits;
-        if fused_greedy {
-            tape.lm_head_greedy_prepped(
-                self.head,
-                head_in,
+        let n_tiles = (self.cfg.vocab + 511) / 512;
+        let mut head_mode = 0u8; // 0 advance, 1 project logits, 2 single greedy, 3 batch greedy
+        if verify_all {
+            tape.post_pre_norm_xh(
+                None,
+                x_cur,
+                None,
+                Some(self.final_norm.as_buf()),
                 Some(x_h),
                 Some(x_sum),
-                self.scratch.win_ids.as_buf(),
-                self.scratch.win_vals.as_buf(),
-                logits_buf,
-                self.cfg.vocab,
-                self.cfg.vocab,
-                0.0,
+                Some(x_norm),
+                None,
+                OpsPostPreNormXhParams {
+                    count: count as u32,
+                    dim: h as u32,
+                    flags: 8 | 16 | 32 | 64,
+                    tap_stride: 0,
+                    tap_offset: 0,
+                    post_eps: eps,
+                    pre_eps: eps,
+                    pad0: 0,
+                },
             );
-        } else {
-            tape.project_with_prepped_xh(
+            tape.lm_head_batch_prepped(
                 self.head,
-                head_in,
+                x_norm,
                 x_h,
                 x_sum,
-                logits_buf,
-                1,
-                use_nax,
                 true,
+                Some(self.scratch.win_ids.as_buf()),
+                Some(self.scratch.win_vals.as_buf()),
+                None,
+                logits_buf,
+                count,
+                h,
+                self.cfg.vocab,
+                self.cfg.vocab,
+                false,
+                0.0,
+                n_tiles,
             );
+            head_mode = 3;
+        } else if matches!(mode, ChunkMode::EmitLast { .. }) {
+            let head_in = self.scratch.head_in.as_buf();
+            tape.rms_norm(
+                x_cur.at((count - 1) * h * 4),
+                None,
+                Some(self.final_norm.as_buf()),
+                head_in,
+                1,
+                h,
+                eps,
+                0.0,
+            );
+            tape.prep_half_sum(head_in, x_h, x_sum, 1, h);
+            if want_greedy_last && !want_logits {
+                tape.lm_head_greedy_prepped(
+                    self.head,
+                    head_in,
+                    Some(x_h),
+                    Some(x_sum),
+                    self.scratch.win_ids.as_buf(),
+                    self.scratch.win_vals.as_buf(),
+                    logits_buf,
+                    self.cfg.vocab,
+                    self.cfg.vocab,
+                    0.0,
+                );
+                head_mode = 2;
+            } else {
+                tape.project_with_prepped_xh(
+                    self.head,
+                    head_in,
+                    x_h,
+                    x_sum,
+                    logits_buf,
+                    1,
+                    use_nax,
+                    true,
+                );
+                head_mode = 1;
+            }
         }
         let res = tape.execute(gpu, &self.experts.slab_handles);
         self.tape = tape;
         res?;
 
-        let greedy = if emit_greedy {
-            if fused_greedy {
-                let tiles = (self.cfg.vocab + 511) / 512;
-                let win_ids = self.scratch.win_ids.as_slice::<u32>(tiles);
-                let win_vals = self.scratch.win_vals.as_slice::<f32>(tiles);
-                let mut best = f32::MIN;
-                let mut best_id = 0usize;
+        let mut winners = Vec::new();
+        if head_mode == 3 {
+            let ids = self.scratch.win_ids.as_slice::<u32>(count * n_tiles);
+            let vals = self.scratch.win_vals.as_slice::<f32>(count * n_tiles);
+            winners.reserve(count);
+            for row in 0..count {
+                let mut best_v = f32::NEG_INFINITY;
+                let mut best_i = u32::MAX;
+                let r_off = row * n_tiles;
+                for (&id, &v) in ids[r_off..r_off + n_tiles]
+                    .iter()
+                    .zip(vals[r_off..r_off + n_tiles].iter())
+                {
+                    if v.is_nan() {
+                        return Err(format!("non-finite laguna logit at row {row}"));
+                    }
+                    if v > best_v || (v == best_v && id < best_i) {
+                        best_v = v;
+                        best_i = id;
+                    }
+                }
+                if !best_v.is_finite() || best_i as usize >= self.cfg.vocab {
+                    return Err(format!("invalid laguna greedy token at row {row}"));
+                }
+                winners.push(best_i);
+            }
+        } else if want_greedy_last && (head_mode == 2 || head_mode == 1) {
+            let mut best = f32::MIN;
+            let mut best_id = 0usize;
+            if head_mode == 2 {
+                let win_ids = self.scratch.win_ids.as_slice::<u32>(n_tiles);
+                let win_vals = self.scratch.win_vals.as_slice::<f32>(n_tiles);
                 for (&i, &v) in win_ids.iter().zip(win_vals.iter()) {
                     let idx = i as usize;
                     if idx < self.cfg.vocab && v.is_finite() && (v > best || (v == best && idx < best_id)) {
@@ -1194,33 +1383,34 @@ impl Laguna {
                         best_id = idx;
                     }
                 }
-                if !best.is_finite() {
-                    return Err("laguna non-finite logits".into());
-                }
-                Some(best_id as u32)
             } else {
                 let logits_slice = self.scratch.logits.as_slice::<f32>(self.cfg.vocab);
-                let mut best = f32::MIN;
-                let mut best_id = 0usize;
                 for (i, &v) in logits_slice.iter().enumerate() {
                     if v.is_finite() && v > best {
                         best = v;
                         best_id = i;
                     }
                 }
-                if !best.is_finite() {
-                    return Err("laguna non-finite logits".into());
-                }
-                Some(best_id as u32)
             }
-        } else {
-            None
-        };
-        let logits = if need_logits {
+            if !best.is_finite() {
+                return Err("laguna non-finite logits".into());
+            }
+            winners.push(best_id as u32);
+        }
+        let logits = if want_logits && head_mode == 1 {
             self.scratch.logits.as_slice::<f32>(self.cfg.vocab).to_vec()
         } else {
             Vec::new()
         };
-        Ok((logits, greedy))
+        let mut captured = Vec::new();
+        if n_taps > 0 && capture_skip < count {
+            let taps = self.scratch.taps.as_slice::<f32>(count * n_taps * h);
+            captured.reserve(count - capture_skip);
+            for row in capture_skip..count {
+                let off = row * n_taps * h;
+                captured.push(taps[off..off + n_taps * h].to_vec());
+            }
+        }
+        Ok((logits, winners, captured))
     }
 }

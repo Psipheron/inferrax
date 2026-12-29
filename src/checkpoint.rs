@@ -3950,6 +3950,10 @@ impl Checkpoint {
             bs.saturating_sub(1).clamp(1, 4)
         } else if self.has_mistral5_mtp() || self.has_qwen4_mtp() {
             3
+        } else if self.text().get("model_type").and_then(Value::as_str) == Some("laguna") {
+            // Native Laguna linear verification: default to prompt/suffix lookup
+            // speculation when no trained DFlash draft model is attached.
+            8
         } else {
             0
         }

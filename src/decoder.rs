@@ -636,6 +636,7 @@ impl Decoder<'_> {
             State::MuseGlimmer(s) => s.can_verify(),
             State::Qwen4(s) => s.can_verify(),
             State::Mistral5(s) => s.can_verify(),
+            State::Laguna(s) => s.can_verify(),
             _ => false,
         }
     }
@@ -754,6 +755,23 @@ impl Decoder<'_> {
                 let start = end - tokens.len();
                 let submitted = tokens.len() - 1;
                 let State::MuseGlimmer(s) = &mut decoder.state else {
+                    return Err("mixed verification model types".into());
+                };
+                let (ids, replayed, captured) =
+                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                decoder.finish_advance(start + ids.len());
+                Ok((ids, submitted, replayed, captured))
+            }).collect();
+        }
+        if matches!(first.state, State::Laguna(_)) {
+            return rows.iter_mut().map(|(decoder, tokens)| {
+                if !std::ptr::eq(decoder.checkpoint, c) {
+                    return Err("mixed verification checkpoints".into());
+                }
+                let end = decoder.begin_chunk(tokens)?;
+                let start = end - tokens.len();
+                let submitted = tokens.len() - 1;
+                let State::Laguna(s) = &mut decoder.state else {
                     return Err("mixed verification model types".into());
                 };
                 let (ids, replayed, captured) =
@@ -1057,14 +1075,18 @@ impl Decoder<'_> {
             return Ok((end, Vec::new(), captured, pre_tok));
         }
         if matches!(self.state, State::Laguna(_)) {
-            if capture_layers.is_some() {
-                return Err("target capture is not supported for Laguna".into());
-            }
             let end = self.begin_chunk(tokens)?;
             let start = end - tokens.len();
             let State::Laguna(s) = &mut self.state else { unreachable!() };
-            let (_, pre_tok) = s.forward_tokens(self.checkpoint, tokens, start, false, emit_greedy)?;
-            return Ok((end, Vec::new(), Vec::new(), pre_tok));
+            let (_, winners, captured) = s.forward_tokens_capturing(
+                self.checkpoint,
+                tokens,
+                start,
+                false,
+                emit_greedy,
+                capture_layers,
+            )?;
+            return Ok((end, Vec::new(), captured, winners.first().copied()));
         }
         if capture_layers.is_some() {
             return Err("DFlash2 target capture requires Qwen4, Inkling2, or MuseGlimmer".into());
