@@ -380,6 +380,21 @@ pub(crate) struct OpsQkRopeKvParams {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsLagunaKvParams {
+    pub count: u32,
+    pub nq: u32,
+    pub nk: u32,
+    pub head_dim: u32,
+    pub base_pos: u32,
+    pub rotary_dim: u32,
+    pub sliding: u32,
+    pub kv_cap: u32,
+    pub eps: f32,
+    pub mscale: f32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OpsPostPreNormXhParams {
     pub count: u32,
@@ -471,6 +486,7 @@ pub(crate) union OpsParamsUnion {
     pub moe_run_lora: OpsMoeRunLoraParams,
     pub qk_rope_kv: OpsQkRopeKvParams,
     pub post_pre: OpsPostPreNormXhParams,
+    pub laguna_kv: OpsLagunaKvParams,
 }
 
 #[repr(C)]
@@ -527,6 +543,10 @@ const OP_QK_ROPE_KV_WRITE: u32 = 37;
 const OP_POST_PRE_NORM_XH: u32 = 38;
 const OP_SWIGLU_TO_XH: u32 = 39;
 const OP_AFFINE4_SWIGLU: u32 = 40;
+const OP_QK_NORM_ROPE_LAGUNA: u32 = 41;
+const OP_SOFTPLUS_HEAD_GATE: u32 = 42;
+const OP_SOFTPLUS_PREP_XH: u32 = 43;
+const OP_QK_NORM_ROPE_KV_LAGUNA: u32 = 44;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -1915,6 +1935,100 @@ impl OpsTape {
         self.cmds.push(c);
     }
 
+    /// Laguna per-head Q/K RMSNorm followed by partial/full half-split RoPE using
+    /// a precomputed `inv_freq` table (length `rotary_dim / 2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_laguna(
+        &mut self,
+        buf: OpsBuf,
+        gamma: OpsBuf,
+        inv_freq: OpsBuf,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        base_pos: usize,
+        eps: f32,
+        mscale: f32,
+    ) {
+        let mut c = Self::blank(OP_QK_NORM_ROPE_LAGUNA);
+        c.b[0] = buf;
+        c.b[1] = gamma;
+        c.b[2] = inv_freq;
+        c.p = OpsParamsUnion {
+            qk_rope: OpsQkRopeParams {
+                count: count as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                base_pos: base_pos as u32,
+                has_norm: 1,
+                eps,
+                rope_theta: mscale,
+                pad0: rotary_dim as u32,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Multiply attention output `[count, n_heads, head_dim]` per head by
+    /// `softplus(gate[count, n_heads])` (Laguna per-head attention gating).
+    pub fn softplus_head_gate(
+        &mut self,
+        out: OpsBuf,
+        gate: OpsBuf,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) {
+        let mut c = Self::blank(OP_SOFTPLUS_HEAD_GATE);
+        c.b[0] = out;
+        c.b[1] = gate;
+        c.p = OpsParamsUnion {
+            qk_rope: OpsQkRopeParams {
+                count: count as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                base_pos: 0,
+                has_norm: 0,
+                eps: 0.0,
+                rope_theta: 0.0,
+                pad0: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Laguna attention-output softplus per-head gate + FP16 x_h / FP32 group-64 x_sum prep.
+    pub fn softplus_head_gate_prep_xh(
+        &mut self,
+        attn: OpsBuf,
+        gate: OpsBuf,
+        out_h: OpsBuf,
+        out_sum: OpsBuf,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) {
+        let mut c = Self::blank(OP_SOFTPLUS_PREP_XH);
+        c.b[0] = attn;
+        c.b[1] = gate;
+        c.b[2] = out_h;
+        c.b[3] = out_sum;
+        c.p = OpsParamsUnion {
+            qk_rope: OpsQkRopeParams {
+                count: count as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                base_pos: 0,
+                has_norm: 0,
+                eps: 0.0,
+                rope_theta: 0.0,
+                pad0: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
     /// Vectorized `silu(gate) * up` (`total_elems` must be a multiple of 4).
     pub fn swiglu_mul(&mut self, gate: OpsBuf, up: OpsBuf, out: OpsBuf, total_elems: usize) {
         let mut c = Self::blank(OP_SWIGLU_MUL);
@@ -2149,6 +2263,33 @@ impl OpsTape {
         c.b[8] = v_scales.unwrap_or(OpsBuf::NULL);
         c.b[9] = tree_meta.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion { qk_rope_kv: params };
+        self.cmds.push(c);
+    }
+
+    /// Laguna fused Q/K RMSNorm+RoPE and FP16 KV write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_kv_laguna(
+        &mut self,
+        q_buf: OpsBuf,
+        k_buf: OpsBuf,
+        v_buf: OpsBuf,
+        q_gamma: OpsBuf,
+        k_gamma: OpsBuf,
+        inv_freq: OpsBuf,
+        k_cache: OpsBuf,
+        v_cache: OpsBuf,
+        params: OpsLagunaKvParams,
+    ) {
+        let mut c = Self::blank(OP_QK_NORM_ROPE_KV_LAGUNA);
+        c.b[0] = q_buf;
+        c.b[1] = k_buf;
+        c.b[2] = v_buf;
+        c.b[3] = q_gamma;
+        c.b[4] = k_gamma;
+        c.b[5] = inv_freq;
+        c.b[6] = k_cache;
+        c.b[7] = v_cache;
+        c.p = OpsParamsUnion { laguna_kv: params };
         self.cmds.push(c);
     }
 

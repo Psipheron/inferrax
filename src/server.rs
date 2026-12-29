@@ -526,6 +526,7 @@ impl ChatFormatter {
             TemplateKind::Inkling2 => "inkling2",
             TemplateKind::MuseGlimmer => "muse_glimmer",
             TemplateKind::DeepSeekV41 => "deepseek_v41",
+            TemplateKind::Laguna => "laguna",
             TemplateKind::Raw => "raw",
         }
     }
@@ -612,6 +613,7 @@ enum TemplateKind {
     Inkling2,
     MuseGlimmer,
     DeepSeekV41,
+    Laguna,
     Raw,
 }
 
@@ -661,6 +663,8 @@ struct ChatTokenizer {
     ds_system: Option<u32>,
     ds_user: Option<u32>,
     ds_assistant: Option<u32>,
+    laguna_bos: Option<u32>,
+    laguna_end: Option<u32>,
 }
 
 impl ChatTokenizer {
@@ -725,9 +729,13 @@ impl ChatTokenizer {
         let ds_eos = tokenizer.token_to_id("<｜end▁of▁sentence｜>");
         let ds_system = tokenizer.token_to_id("<｜System｜>");
         let ds_user = tokenizer.token_to_id("<｜User｜>");
-        let ds_assistant = tokenizer.token_to_id("<｜Assistant｜>");
+        let ds_assistant = tokenizer.token_to_id("<｜tool▁outputs▁end｜>");
+        let laguna_bos = tokenizer.token_to_id("〈|EOS|〉");
+        let laguna_end = tokenizer.token_to_id("</assistant>");
 
-        let kind = if model_type.starts_with("deepseek_")
+        let kind = if model_type == "laguna" && laguna_bos.is_some() && laguna_end.is_some() {
+            TemplateKind::Laguna
+        } else if model_type.starts_with("deepseek_")
             && ds_user.is_some()
             && ds_assistant.is_some()
         {
@@ -822,6 +830,8 @@ impl ChatTokenizer {
             ds_system,
             ds_user,
             ds_assistant,
+            laguna_bos,
+            laguna_end,
         })
     }
 
@@ -890,6 +900,7 @@ impl ChatTokenizer {
             || (self.kind == TemplateKind::MuseGlimmer
                 && (self.muse_eot == Some(id) || self.muse_end_of_text == Some(id)))
             || (self.kind == TemplateKind::DeepSeekV41 && self.ds_eos == Some(id))
+            || (self.kind == TemplateKind::Laguna && self.laguna_end == Some(id))
     }
 
     fn extra_eos_ids(&self) -> Vec<u32> {
@@ -911,6 +922,13 @@ impl ChatTokenizer {
         }
         if self.kind == TemplateKind::DeepSeekV41 {
             if let Some(id) = self.ds_eos {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        if self.kind == TemplateKind::Laguna {
+            if let Some(id) = self.laguna_end {
                 if !out.contains(&id) {
                     out.push(id);
                 }
@@ -2025,6 +2043,112 @@ impl ChatTokenizer {
                 }
                 initial_think_close = if thinking { Some("</think>") } else { None };
             }
+            TemplateKind::Laguna => {
+                // Exact Laguna-XS-2.1 `chat_template.jinja` (poolside_v1) rendering.
+                let thinking = !matches!(effort, "off" | "none");
+                if let Some(bos) = self.laguna_bos {
+                    ids.push(bos);
+                }
+                let mut sys_msg = String::new();
+                let mut start_idx = 0usize;
+                if let Some(first) = messages.first() {
+                    if first.role == "system" || first.role == "developer" {
+                        sys_msg = first.content.clone();
+                        start_idx = 1;
+                    }
+                }
+                if !extra_sys.is_empty() {
+                    if !sys_msg.is_empty() {
+                        sys_msg.push_str("\n\n");
+                    }
+                    sys_msg.push_str(extra_sys.trim_start_matches('\n'));
+                }
+                if !sys_msg.trim().is_empty() || !effective_tools.is_empty() {
+                    let mut sys = String::from("<system>\n");
+                    if !sys_msg.trim().is_empty() {
+                        sys.push('\n');
+                        sys.push_str(sys_msg.trim_end());
+                    }
+                    if !effective_tools.is_empty() {
+                        sys.push_str("\n\n### Tools\n\n");
+                        sys.push_str(&render_laguna_tools(effective_tools, thinking));
+                    }
+                    sys.push_str("\n</system>\n");
+                    ids.extend(self.encode_plain(&sys)?);
+                    boundaries.push(ids.len());
+                }
+                for msg in &messages[start_idx..] {
+                    match msg.role.as_str() {
+                        "system" | "developer" => {
+                            ids.extend(self.encode_plain(&format!(
+                                "<system>\n{}\n</system>\n",
+                                msg.content
+                            ))?);
+                        }
+                        "user" => {
+                            ids.extend(self.encode_plain(&format!(
+                                "<user>\n{}\n</user>\n",
+                                msg.content
+                            ))?);
+                        }
+                        "assistant" => {
+                            let mut content = msg.content.clone();
+                            let mut reasoning = msg.reasoning.clone();
+                            if content.contains("</think>") {
+                                if reasoning.is_empty() {
+                                    let before = content.split("</think>").next().unwrap_or("");
+                                    let before = before.trim_end_matches('\n');
+                                    let r = before.rsplit_once("<think>")
+                                        .map(|(_, rhs)| rhs)
+                                        .unwrap_or(before);
+                                    reasoning = r.trim_start_matches('\n').to_owned();
+                                }
+                                content = content.split("</think>").nth(1)
+                                    .unwrap_or("")
+                                    .trim_start_matches('\n')
+                                    .to_owned();
+                            }
+                            let mut body = String::from("<assistant>\n");
+                            if !reasoning.is_empty() {
+                                body.push_str("<think>");
+                                body.push('\n');
+                                body.push_str(reasoning.trim());
+                                body.push('\n');
+                                body.push_str("</think>");
+                                body.push('\n');
+                            } else {
+                                body.push_str("</think>");
+                                body.push('\n');
+                            }
+                            if !content.trim().is_empty() {
+                                body.push_str(content.trim());
+                                body.push('\n');
+                            }
+                            if !msg.tool_calls.is_empty() {
+                                body.push_str(&render_laguna_tool_calls(&msg.tool_calls));
+                            }
+                            body.push_str("</assistant>\n");
+                            ids.extend(self.encode_plain(&body)?);
+                        }
+                        "tool" => {
+                            ids.extend(self.encode_plain(&format!(
+                                "<tool_response>\n{}\n</tool_response>\n",
+                                msg.content
+                            ))?);
+                        }
+                        other => return Err(format!("unsupported message role: {other}")),
+                    }
+                    boundaries.push(ids.len());
+                }
+                ids.extend(self.encode_plain("<assistant>\n")?);
+                if thinking {
+                    ids.extend(self.encode_plain("<think>")?);
+                    initial_think_close = Some("</think>");
+                } else {
+                    ids.extend(self.encode_plain("</think>")?);
+                    initial_think_close = None;
+                }
+            }
             TemplateKind::Raw => {
                 let mut text = String::new();
                 if !extra_sys.is_empty() {
@@ -2181,6 +2305,51 @@ fn render_mistral_tool_calls_json(calls: &[ToolCall]) -> String {
         })
         .collect();
     Value::Array(arr).to_string()
+}
+
+fn render_laguna_tools(tools: &[ToolSpec], thinking: bool) -> String {
+    let mut out = String::from("You may call functions to assist with the user query.\nAll available function signatures are listed below:\n<available_tools>\n");
+    for t in tools {
+        let obj = json!({
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            }
+        });
+        out.push_str(&obj.to_string());
+        out.push('\n');
+    }
+    out.push_str("</available_tools>\n\n");
+    if thinking {
+        out.push_str("Wrap your thinking in ' thinking', '</think>' tags, followed by a function call. For each function call, return an unescaped XML-like object with function name and arguments within '<tool_call>' and '</tool_call>' tags, like here:\n thinking your thoughts here </think>\n<tool_call>function-name\n<arg_key>argument-key</arg_key>\n<arg_value>value-of-argument-key</arg_value>\n</tool_call>");
+    } else {
+        out.push_str("For each function call, return an unescaped XML-like object with function name and arguments within '<tool_call>' and '</tool_call>' tags, like here:\n<tool_call>function-name\n<arg_key>argument-key</arg_key>\n<arg_value>value-of-argument-key</arg_value>\n</tool_call>");
+    }
+    out
+}
+
+fn render_laguna_tool_calls(calls: &[ToolCall]) -> String {
+    let mut out = String::new();
+    for call in calls {
+        out.push_str("<tool_call>");
+        out.push_str(&call.name);
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&call.arguments_json) {
+            for (k, v) in map {
+                out.push_str("<arg_key>");
+                out.push_str(&k);
+                out.push_str("</arg_key>\n<arg_value>");
+                match v {
+                    Value::String(s) => out.push_str(&s),
+                    other => out.push_str(&other.to_string()),
+                }
+                out.push_str("</arg_value>\n");
+            }
+        }
+        out.push_str("</tool_call>\n");
+    }
+    out
 }
 
 fn render_qwen_tools(tools: &[ToolSpec]) -> String {
@@ -2393,6 +2562,51 @@ fn parse_tool_call_body_typed(
             return out;
         }
     }
+    // 1b. Laguna / poolside_v1 XML format:
+    //     `<tool_call>NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>...</tool_call>`
+    if trimmed.contains("<arg_key>") || trimmed.contains("<arg_value>") {
+        let first_tag = trimmed
+            .find("<arg_key>")
+            .or_else(|| trimmed.find("<arg_value>"))
+            .unwrap_or(trimmed.len());
+        let name = trimmed[..first_tag].trim().to_owned();
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let str_keys = tool_string_params.and_then(|m| m.get(&name));
+        let mut args = Map::new();
+        let mut pre = trimmed;
+        while let Some(kstart) = pre.find("<arg_key>") {
+            pre = &pre[kstart + "<arg_key>".len()..];
+            let Some(kend) = pre.find("</arg_key>") else {
+                return Vec::new();
+            };
+            let key = pre[..kend].trim().to_owned();
+            pre = &pre[kend + "</arg_key>".len()..];
+            let Some(vstart) = pre.find("<arg_value>") else {
+                return Vec::new();
+            };
+            pre = &pre[vstart + "<arg_value>".len()..];
+            let Some(vend) = pre.find("</arg_value>") else {
+                return Vec::new();
+            };
+            let raw_val = &pre[..vend];
+            let force_string = str_keys.is_some_and(|s| s.contains(&key));
+            let val = if force_string {
+                Value::String(raw_val.to_owned())
+            } else {
+                serde_json::from_str::<Value>(raw_val.trim())
+                    .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+            };
+            args.insert(key, val);
+            pre = &pre[vend + "</arg_value>".len()..];
+        }
+        return vec![ToolCall {
+            id: next_id(),
+            name,
+            arguments_json: Value::Object(args).to_string(),
+        }];
+    }
     // 2. JSON object or array fallback: {"name": "...", "arguments": {...}} or [{...}, ...]
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         return tool_calls_from_json_value(&val, next_id);
@@ -2480,7 +2694,32 @@ fn find_xml_tool_call_end(buf: &str) -> Option<usize> {
             find_unquoted_tag(trimmed, "</tool_call>").map(|p| lead + p)
         }
     } else {
-        buf.find("</tool_call>")
+        // Laguna / poolside_v1 (`NAME<arg_key>...<arg_value>...`) and generic raw text:
+        // skip `</tool_call>` occurrences inside `<arg_value>...</arg_value>` payloads.
+        let mut i = lead;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            if rest.starts_with("<arg_value>") {
+                let after = i + "<arg_value>".len();
+                let end = buf[after..].find("</arg_value>")?;
+                i = after + end + "</arg_value>".len();
+            } else {
+                let next_val = rest.find("<arg_value>");
+                let next_close = rest.find("</tool_call>");
+                match (next_val, next_close) {
+                    (Some(v), Some(c)) => {
+                        if c < v {
+                            return Some(i + c);
+                        }
+                        i += v;
+                    }
+                    (Some(v), None) => i += v,
+                    (None, Some(c)) => return Some(i + c),
+                    (None, None) => return None,
+                }
+            }
+        }
+        None
     }
 }
 
@@ -4883,6 +5122,7 @@ impl Server {
             TemplateKind::Inkling2 => "inkling2",
             TemplateKind::MuseGlimmer => "muse_glimmer",
             TemplateKind::DeepSeekV41 => "deepseek_v41",
+            TemplateKind::Laguna => "laguna",
             TemplateKind::Raw => "raw",
         }
     }
@@ -4908,6 +5148,7 @@ impl Server {
                 | TemplateKind::Inkling2
                 | TemplateKind::MuseGlimmer
                 | TemplateKind::DeepSeekV41
+                | TemplateKind::Laguna
         )
     }
 
@@ -5314,6 +5555,7 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
             | TemplateKind::Inkling2
             | TemplateKind::MuseGlimmer
             | TemplateKind::DeepSeekV41
+            | TemplateKind::Laguna
     );
     let mut card = build_model_card_with_vision(
         id,
@@ -5488,6 +5730,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 TemplateKind::Inkling2 => "inkling2",
                 TemplateKind::MuseGlimmer => "muse_glimmer",
                 TemplateKind::DeepSeekV41 => "deepseek_v41",
+                TemplateKind::Laguna => "laguna",
                 TemplateKind::Raw => "raw",
             };
             let mut health = json!({
@@ -5670,6 +5913,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     TemplateKind::Inkling2 => "inkling2",
                     TemplateKind::MuseGlimmer => "muse_glimmer",
                     TemplateKind::DeepSeekV41 => "deepseek_v41",
+                    TemplateKind::Laguna => "laguna",
                     TemplateKind::Raw => "raw",
                 }
                 .to_owned(),

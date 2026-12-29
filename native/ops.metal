@@ -6835,8 +6835,10 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
                                 uint lane [[thread_index_in_simdgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
     (void)norm_sq;
+    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
     threadgroup half x_tg[4096];
     threadgroup float x_gsum[64];
+    threadgroup float x_hsum[128];
     threadgroup float sm_sq[4];
     threadgroup uint tg_top_ids[16];
     uint slot = tgid.y;
@@ -6931,11 +6933,13 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
                 float4 v = x4[j];
                 if (do_norm) v *= g4[j] * inv_rms;
                 xh4[j] = half4(v);
-                float gs = (v.x + v.y) + (v.z + v.w);
-                gs += simd_shuffle_xor(gs, 8u);
-                gs += simd_shuffle_xor(gs, 4u);
-                gs += simd_shuffle_xor(gs, 2u);
-                gs += simd_shuffle_xor(gs, 1u);
+                float hs = (v.x + v.y) + (v.z + v.w);
+                hs += simd_shuffle_xor(hs, 4u);
+                hs += simd_shuffle_xor(hs, 2u);
+                hs += simd_shuffle_xor(hs, 1u);
+                if (sub_lane == 0u) x_hsum[g * 2u] = hs;
+                if (sub_lane == 8u) x_hsum[g * 2u + 1u] = hs;
+                float gs = hs + simd_shuffle_xor(hs, 8u);
                 if (sub_lane == 0u) x_gsum[g] = gs;
             }
         } else {
@@ -7011,13 +7015,13 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
         float g0 = ops_half_simd_sum(ag0) * ep.gate_scale2;
         float u0 = ops_half_simd_sum(au0) * ep.up_scale2;
         if (sub_lane == 0u) {
-            mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap));
+            mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
         }
         if (v1) {
             float g1 = ops_half_simd_sum(ag1) * ep.gate_scale2;
             float u1 = ops_half_simd_sum(au1) * ep.up_scale2;
             if (sub_lane == 0u) {
-                mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap));
+                mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
         }
         return;
@@ -7127,6 +7131,60 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
                     au1 = fma(float(du1), usc1, au1);
                 }
             }
+        } else if (use_tg && p.fmt == 2u && p.count == 1u && (cols & 1023u) == 0u) {
+            // Vectorized affine4 g64 decode path: each lane processes 32 cols (uint4 = 4 words),
+            // 32 lanes cover 1024 cols per iteration (2 iterations for hidden=2048).
+            device const uchar *gb = reinterpret_cast<device const uchar *>(ep.gate_addr);
+            device const uchar *ub = reinterpret_cast<device const uchar *>(ep.up_addr);
+            ulong wb = ulong(p.inter) * (cols >> 1);
+            ulong sb = ulong(p.inter) * (cols >> 6) * 2u;
+            uint g_st = cols >> 6;
+            uint u4_st = cols >> 5;
+            device const uint4 *gw0 = reinterpret_cast<device const uint4 *>(gb) + ulong(r0) * u4_st;
+            device const uint4 *gw1 = v1 ? (reinterpret_cast<device const uint4 *>(gb) + ulong(r1) * u4_st) : gw0;
+            device const uint4 *uw0 = reinterpret_cast<device const uint4 *>(ub) + ulong(r0) * u4_st;
+            device const uint4 *uw1 = v1 ? (reinterpret_cast<device const uint4 *>(ub) + ulong(r1) * u4_st) : uw0;
+            device const ushort *gs0 = reinterpret_cast<device const ushort *>(gb + wb) + ulong(r0) * g_st;
+            device const ushort *gs1 = v1 ? (reinterpret_cast<device const ushort *>(gb + wb) + ulong(r1) * g_st) : gs0;
+            device const ushort *gb0 = reinterpret_cast<device const ushort *>(gb + wb + sb) + ulong(r0) * g_st;
+            device const ushort *gb1 = v1 ? (reinterpret_cast<device const ushort *>(gb + wb + sb) + ulong(r1) * g_st) : gb0;
+            device const ushort *us0 = reinterpret_cast<device const ushort *>(ub + wb) + ulong(r0) * g_st;
+            device const ushort *us1 = v1 ? (reinterpret_cast<device const ushort *>(ub + wb) + ulong(r1) * g_st) : us0;
+            device const ushort *ub0 = reinterpret_cast<device const ushort *>(ub + wb + sb) + ulong(r0) * g_st;
+            device const ushort *ub1 = v1 ? (reinterpret_cast<device const ushort *>(ub + wb + sb) + ulong(r1) * g_st) : ub0;
+            uint half_lane = lane & 1u;
+            uint g_lane = lane >> 1;
+            for (uint col = 0u; col < cols; col += 1024u) {
+                uint idx4 = (col >> 5) + lane;
+                uint xb4 = (col >> 2) + lane * 8u;
+                uint gi = (col >> 6) + g_lane;
+                uint xhi = gi * 2u + half_lane;
+                half4 x0 = xh4[xb4 + 0u], x1 = xh4[xb4 + 1u], x2 = xh4[xb4 + 2u], x3 = xh4[xb4 + 3u];
+                half4 x4v = xh4[xb4 + 4u], x5 = xh4[xb4 + 5u], x6 = xh4[xb4 + 6u], x7 = xh4[xb4 + 7u];
+                #define GU_AFF4(ACC, PW, SP, BP) do { \
+                    uint4 pw = (PW); \
+                    float sc = unpack_bf16_1((SP)[gi]); \
+                    float bs = unpack_bf16_1((BP)[gi]); \
+                    half d0 = dot(half4(pw.x & 15u, (pw.x >> 4) & 15u, (pw.x >> 8) & 15u, (pw.x >> 12) & 15u), x0) \
+                            + dot(half4((pw.x >> 16) & 15u, (pw.x >> 20) & 15u, (pw.x >> 24) & 15u, pw.x >> 28), x1); \
+                    half d1 = dot(half4(pw.y & 15u, (pw.y >> 4) & 15u, (pw.y >> 8) & 15u, (pw.y >> 12) & 15u), x2) \
+                            + dot(half4((pw.y >> 16) & 15u, (pw.y >> 20) & 15u, (pw.y >> 24) & 15u, pw.y >> 28), x3); \
+                    half d2 = dot(half4(pw.z & 15u, (pw.z >> 4) & 15u, (pw.z >> 8) & 15u, (pw.z >> 12) & 15u), x4v) \
+                            + dot(half4((pw.z >> 16) & 15u, (pw.z >> 20) & 15u, (pw.z >> 24) & 15u, pw.z >> 28), x5); \
+                    half d3 = dot(half4(pw.w & 15u, (pw.w >> 4) & 15u, (pw.w >> 8) & 15u, (pw.w >> 12) & 15u), x6) \
+                            + dot(half4((pw.w >> 16) & 15u, (pw.w >> 20) & 15u, (pw.w >> 24) & 15u, pw.w >> 28), x7); \
+                    float dv = float((d0 + d1) + (d2 + d3)); \
+                    (ACC) = fma(dv, sc, (ACC)); \
+                    (ACC) = fma(x_hsum[xhi], bs, (ACC)); \
+                } while (0)
+                GU_AFF4(ag0, gw0[idx4], gs0, gb0);
+                GU_AFF4(au0, uw0[idx4], us0, ub0);
+                if (v1) {
+                    GU_AFF4(ag1, gw1[idx4], gs1, gb1);
+                    GU_AFF4(au1, uw1[idx4], us1, ub1);
+                }
+                #undef GU_AFF4
+            }
         } else if (use_tg && (cols & 63u) == 0u) {
             device const uchar *gb = reinterpret_cast<device const uchar *>(ep.gate_addr);
             device const uchar *ub = reinterpret_cast<device const uchar *>(ep.up_addr);
@@ -7173,24 +7231,24 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
             device const float *xt = x + ulong(t) * cols;
             float g0 = ops_moe_dot_row(ep.gate_addr, r0, cols, p.inter, p.fmt, xt, lane) * ep.gate_scale2;
             float u0 = ops_moe_dot_row(ep.up_addr,   r0, cols, p.inter, p.fmt, xt, lane) * ep.up_scale2;
-            if (lane == 0u) mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap));
+            if (lane == 0u) mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             if (v1) {
                 float g1 = ops_moe_dot_row(ep.gate_addr, r1, cols, p.inter, p.fmt, xt, lane) * ep.gate_scale2;
                 float u1 = ops_moe_dot_row(ep.up_addr,   r1, cols, p.inter, p.fmt, xt, lane) * ep.up_scale2;
-                if (lane == 0u) mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap));
+                if (lane == 0u) mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
             continue;
         }
         float g0 = simd_sum(ag0) * ep.gate_scale2;
         float u0 = simd_sum(au0) * ep.up_scale2;
         if (lane == 0u) {
-            mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap));
+            mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
         }
         if (v1) {
             float g1 = simd_sum(ag1) * ep.gate_scale2;
             float u1 = simd_sum(au1) * ep.up_scale2;
             if (lane == 0u) {
-                mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap));
+                mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
         }
     }
@@ -7222,7 +7280,8 @@ kernel void ops_moe_down_combine_par(device const half *mid [[buffer(0)]],
     uint eid = top_ids[slot];
     float scale_out = top_wts[slot];
     OpsMoePlanePtr ep = planes[eid];
-    scale_out *= ep.down_scale2;
+    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
+    scale_out *= ep.down_scale2 * mid_inv;
     uint cols = p.inter;
     device const half4 *m4 = reinterpret_cast<device const half4 *>(mid + slot * cols);
 
@@ -7269,6 +7328,38 @@ kernel void ops_moe_down_combine_par(device const half *mid [[buffer(0)]],
             partials[sub_sg * 2u + 0u][sg] = a0;
             partials[sub_sg * 2u + 1u][sg] = a1;
         }
+    } else if (p.count == 1u && (cols & 511u) == 0u) {
+        // Vectorized affine4 g64 decode path (cols=512): each lane processes 16 cols (uint2).
+        device const uchar *db = reinterpret_cast<device const uchar *>(ep.down_addr);
+        ulong wb = ulong(p.hidden) * (cols >> 1);
+        ulong sb = ulong(p.hidden) * (cols >> 6) * 2u;
+        uint w2_st = cols >> 4;
+        uint g_st = cols >> 6;
+        uint gi = lane >> 2;
+        device const uint2 *w0 = reinterpret_cast<device const uint2 *>(db) + ulong(r0 + 0u) * w2_st;
+        device const uint2 *w1 = (n_rows > 1u) ? (reinterpret_cast<device const uint2 *>(db) + ulong(r0 + 1u) * w2_st) : w0;
+        device const uint2 *w2 = (n_rows > 2u) ? (reinterpret_cast<device const uint2 *>(db) + ulong(r0 + 2u) * w2_st) : w0;
+        device const uint2 *w3 = (n_rows > 3u) ? (reinterpret_cast<device const uint2 *>(db) + ulong(r0 + 3u) * w2_st) : w0;
+        device const ushort *sc_all = reinterpret_cast<device const ushort *>(db + wb);
+        device const ushort *bi_all = reinterpret_cast<device const ushort *>(db + wb + sb);
+        half4 xa = m4[lane * 4u + 0u], xb = m4[lane * 4u + 1u];
+        half4 xc = m4[lane * 4u + 2u], xd = m4[lane * 4u + 3u];
+        #define DN4_AFF2(ACC, WP, RIDX) do { \
+            uint2 pw = (WP)[lane]; \
+            float sc = unpack_bf16_1(sc_all[ulong(RIDX) * g_st + gi]); \
+            float bi = unpack_bf16_1(bi_all[ulong(RIDX) * g_st + gi]); \
+            half hsc = half(sc), hbi = half(bi); \
+            half4 w0a = half4(pw.x & 15u, (pw.x >> 4) & 15u, (pw.x >> 8) & 15u, (pw.x >> 12) & 15u) * hsc + hbi; \
+            half4 w0b = half4((pw.x >> 16) & 15u, (pw.x >> 20) & 15u, (pw.x >> 24) & 15u, pw.x >> 28) * hsc + hbi; \
+            half4 w1a = half4(pw.y & 15u, (pw.y >> 4) & 15u, (pw.y >> 8) & 15u, (pw.y >> 12) & 15u) * hsc + hbi; \
+            half4 w1b = half4((pw.y >> 16) & 15u, (pw.y >> 20) & 15u, (pw.y >> 24) & 15u, pw.y >> 28) * hsc + hbi; \
+            (ACC) += float(dot(w0a, xa) + dot(w0b, xb) + dot(w1a, xc) + dot(w1b, xd)); \
+        } while (0)
+        DN4_AFF2(a0, w0, r0 + 0u);
+        if (n_rows > 1u) { DN4_AFF2(a1, w1, r0 + 1u); }
+        if (n_rows > 2u) { DN4_AFF2(a2, w2, r0 + 2u); }
+        if (n_rows > 3u) { DN4_AFF2(a3, w3, r0 + 3u); }
+        #undef DN4_AFF2
     } else {
         device const uchar *db = reinterpret_cast<device const uchar *>(ep.down_addr);
         ulong wb = ulong(p.hidden) * (cols >> 1);
@@ -7363,6 +7454,7 @@ kernel void ops_moe_down_combine(device const half *mid [[buffer(0)]],
         uint eid = top_ids[sbase + k];
         float wt = top_wts[sbase + k];
         OpsMoePlanePtr ep = planes[eid];
+        float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
         device const half4 *m4 = reinterpret_cast<device const half4 *>(mid + (sbase + k) * cols);
         float acc = 0.0f;
         if (p.fmt == 0u) {
@@ -7415,7 +7507,7 @@ kernel void ops_moe_down_combine(device const half *mid [[buffer(0)]],
                 }
             }
         }
-        tot += simd_sum(acc) * (wt * ep.down_scale2);
+        tot += simd_sum(acc) * (wt * ep.down_scale2 * mid_inv);
     }
     if (lane == 0u) {
         out[ulong(t) * p.hidden + row] = tot;
@@ -7935,6 +8027,7 @@ kernel void ops_moe_grouped_gate_up(device const uchar *x_raw [[buffer(0)]],
                                     uint2 tgid [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
     if (tgid.y >= n_bkts) return;
     uint base_row = tgid.x * 16u + sg * 4u;
@@ -8051,11 +8144,11 @@ kernel void ops_moe_grouped_gate_up(device const uchar *x_raw [[buffer(0)]],
             }
             float g0v = simd_sum(ag0) * ep.gate_scale2;
             float u0v = simd_sum(au0) * ep.up_scale2;
-            if (lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap));
+            if (lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             if (v1) {
                 float g1v = simd_sum(ag1) * ep.gate_scale2;
                 float u1v = simd_sum(au1) * ep.up_scale2;
-                if (lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap));
+                if (lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
         }
         return;
@@ -8223,7 +8316,7 @@ kernel void ops_moe_grouped_gate_up(device const uchar *x_raw [[buffer(0)]],
         #define GU_STORE(K, SL) do { \
             float gv = simd_sum(ag##K) * ep.gate_scale2; \
             float uv = simd_sum(au##K) * ep.up_scale2; \
-            if (lane == 0u) mid[ulong(SL) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
+            if (lane == 0u) mid[ulong(SL) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
         } while (0)
         GU_STORE(0, s0);
         if (n > 1u) { GU_STORE(1, s1); }
@@ -8249,6 +8342,7 @@ kernel void ops_moe_grouped_down(device const half *mid [[buffer(0)]],
                                  uint2 tgid [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
     if (tgid.y >= n_bkts) return;
     uint base_row = tgid.x * 16u + sg * 4u;
@@ -8345,7 +8439,7 @@ kernel void ops_moe_grouped_down(device const half *mid [[buffer(0)]],
                 if (n_rows > 3u) { uint e3 = uint(sc3[g]); a3 = fma(float(d3), (e3 == 0u) ? 5.8774718e-39f : as_type<float>(e3 << 23), a3); }
             }
         }
-        float sc_out = top_wts[s0] * ep.down_scale2;
+        float sc_out = top_wts[s0] * ep.down_scale2 * mid_inv;
         float v0 = simd_sum(a0) * sc_out;
         float v1 = (n_rows > 1u) ? (simd_sum(a1) * sc_out) : 0.0f;
         float v2 = (n_rows > 2u) ? (simd_sum(a2) * sc_out) : 0.0f;
@@ -8489,7 +8583,7 @@ kernel void ops_moe_grouped_down(device const half *mid [[buffer(0)]],
         }
 
         #define DN_STORE(K, SL) do { \
-            float v = simd_sum(a##K) * (top_wts[SL] * ep.down_scale2); \
+            float v = simd_sum(a##K) * (top_wts[SL] * ep.down_scale2 * mid_inv); \
             if (lane == 0u) { \
                 if (f32_out) slot_out_f[ulong(SL) * p.hidden + row] = v; \
                 else         slot_out_h[ulong(SL) * p.hidden + row] = half(clamp(v, -65504.0f, 65504.0f)); \
@@ -8544,6 +8638,17 @@ kernel void ops_moe_slot_reduce(device const uchar *slot_out_raw [[buffer(0)]],
             o4[ulong(t) * h4 + d4] = sum;
             return;
         }
+        if (f32_in && sorted_mode) {
+            device const float4 *f4 = reinterpret_cast<device const float4 *>(slot_out_raw);
+            float4 sum = float4(0.0f);
+            for (uint k = 0u; k < p.top_k; ++k) {
+                ulong sl = sbase + k;
+                ulong pos = ulong(sorted_slots[n_slots + sl]);
+                sum += f4[pos * h4 + d4] * top_wts[sl];
+            }
+            o4[ulong(t) * h4 + d4] = sum;
+            return;
+        }
         device const half4 *s4 = reinterpret_cast<device const half4 *>(slot_out_raw);
         float4 sum = float4(0.0f);
         if (sorted_mode) {
@@ -8566,6 +8671,17 @@ kernel void ops_moe_slot_reduce(device const uchar *slot_out_raw [[buffer(0)]],
         device const float *f1 = reinterpret_cast<device const float *>(slot_out_raw);
         float sum = 0.0f;
         for (uint k = 0u; k < p.top_k; ++k) sum += f1[(sbase + k) * p.hidden + d];
+        out[ulong(t) * p.hidden + d] = sum;
+        return;
+    }
+    if (f32_in && sorted_mode) {
+        device const float *f1 = reinterpret_cast<device const float *>(slot_out_raw);
+        float sum = 0.0f;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            ulong sl = sbase + k;
+            ulong pos = ulong(sorted_slots[n_slots + sl]);
+            sum += f1[pos * p.hidden + d] * top_wts[sl];
+        }
         out[ulong(t) * p.hidden + d] = sum;
         return;
     }
@@ -8599,6 +8715,7 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
                                        uint tid [[thread_index_in_threadgroup]],
                                        uint lane [[thread_index_in_simdgroup]],
                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
     if (tgid.y >= n_bkts) return;
     OpsMoeBucket bk = buckets[tgid.y];
@@ -8672,11 +8789,11 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
             }
             float g0v = ops_half_simd_sum(ag0) * ep.gate_scale2;
             float u0v = ops_half_simd_sum(au0) * ep.up_scale2;
-            if (sub_lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap));
+            if (sub_lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             if (v1) {
                 float g1v = ops_half_simd_sum(ag1) * ep.gate_scale2;
                 float u1v = ops_half_simd_sum(au1) * ep.up_scale2;
-                if (sub_lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap));
+                if (sub_lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
             return;
         }
@@ -8726,15 +8843,15 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
             float g00v = ops_half_simd_sum(ag00) * ep.gate_scale2, u00v = ops_half_simd_sum(au00) * ep.up_scale2;
             float g01v = ops_half_simd_sum(ag01) * ep.gate_scale2, u01v = ops_half_simd_sum(au01) * ep.up_scale2;
             if (sub_lane == 0u) {
-                mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g00v, u00v, p.act_mode, p.gate_cap, p.up_cap));
-                mid[ulong(s1) * p.inter + r0] = half(ops_moe_act(g01v, u01v, p.act_mode, p.gate_cap, p.up_cap));
+                mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g00v, u00v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+                mid[ulong(s1) * p.inter + r0] = half(ops_moe_act(g01v, u01v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
             if (v1) {
                 float g10v = ops_half_simd_sum(ag10) * ep.gate_scale2, u10v = ops_half_simd_sum(au10) * ep.up_scale2;
                 float g11v = ops_half_simd_sum(ag11) * ep.gate_scale2, u11v = ops_half_simd_sum(au11) * ep.up_scale2;
                 if (sub_lane == 0u) {
-                    mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g10v, u10v, p.act_mode, p.gate_cap, p.up_cap));
-                    mid[ulong(s1) * p.inter + r1] = half(ops_moe_act(g11v, u11v, p.act_mode, p.gate_cap, p.up_cap));
+                    mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g10v, u10v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+                    mid[ulong(s1) * p.inter + r1] = half(ops_moe_act(g11v, u11v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
                 }
             }
             return;
@@ -8782,7 +8899,7 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
             #define GUT4_STORE(K) do { \
                 float gv = ops_half_simd_sum(ag##K) * ep.gate_scale2; \
                 float uv = ops_half_simd_sum(au##K) * ep.up_scale2; \
-                if (sub_lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
+                if (sub_lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
             } while (0)
             GUT4_STORE(0);
             GUT4_STORE(1);
@@ -8883,7 +9000,7 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
         #define GUM_ST(K) do { \
             float gv = simd_sum(ag##K) * ep.gate_scale2; \
             float uv = simd_sum(au##K) * ep.up_scale2; \
-            if (lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
+            if (lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
         } while (0)
         GUM_ST(0);
         if (n > 1u) { GUM_ST(1); }
@@ -8908,6 +9025,7 @@ kernel void ops_moe_grouped_down_t4(device const half *mid [[buffer(0)]],
                                     uint tid [[thread_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
     if (tgid.y >= n_bkts) return;
     OpsMoeBucket bk = buckets[tgid.y];
@@ -8924,7 +9042,7 @@ kernel void ops_moe_grouped_down_t4(device const half *mid [[buffer(0)]],
         uint s = sorted_slots[bk.start + tid];
         s_tg[tid] = s;
         m_tg[tid] = s * cols4;
-        sc_tg[tid] = top_wts[s] * ep.down_scale2;
+        sc_tg[tid] = top_wts[s] * ep.down_scale2 * mid_inv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -9154,6 +9272,7 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
                                        uint tid [[thread_index_in_threadgroup]],
                                        uint lane [[thread_index_in_simdgroup]],
                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
     if (tgid.y >= n_bkts) return;
     OpsMoeBucket bk = buckets[tgid.y];
@@ -9218,10 +9337,10 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
                 }
             }
             float g0v = ops_half_simd_sum(ag0) * ep.gate_scale2, u0v = ops_half_simd_sum(au0) * ep.up_scale2;
-            if (sub_lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap));
+            if (sub_lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             if (v1) {
                 float g1v = ops_half_simd_sum(ag1) * ep.gate_scale2, u1v = ops_half_simd_sum(au1) * ep.up_scale2;
-                if (sub_lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap));
+                if (sub_lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
             return;
         }
@@ -9270,15 +9389,15 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
             float g00v = ops_half_simd_sum(ag00) * ep.gate_scale2, u00v = ops_half_simd_sum(au00) * ep.up_scale2;
             float g01v = ops_half_simd_sum(ag01) * ep.gate_scale2, u01v = ops_half_simd_sum(au01) * ep.up_scale2;
             if (sub_lane == 0u) {
-                mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g00v, u00v, p.act_mode, p.gate_cap, p.up_cap));
-                mid[ulong(s1) * p.inter + r0] = half(ops_moe_act(g01v, u01v, p.act_mode, p.gate_cap, p.up_cap));
+                mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g00v, u00v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+                mid[ulong(s1) * p.inter + r0] = half(ops_moe_act(g01v, u01v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
             if (v1) {
                 float g10v = ops_half_simd_sum(ag10) * ep.gate_scale2, u10v = ops_half_simd_sum(au10) * ep.up_scale2;
                 float g11v = ops_half_simd_sum(ag11) * ep.gate_scale2, u11v = ops_half_simd_sum(au11) * ep.up_scale2;
                 if (sub_lane == 0u) {
-                    mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g10v, u10v, p.act_mode, p.gate_cap, p.up_cap));
-                    mid[ulong(s1) * p.inter + r1] = half(ops_moe_act(g11v, u11v, p.act_mode, p.gate_cap, p.up_cap));
+                    mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g10v, u10v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+                    mid[ulong(s1) * p.inter + r1] = half(ops_moe_act(g11v, u11v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
                 }
             }
             return;
@@ -9329,7 +9448,7 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
             #define GUT8_STORE(K) do { \
                 float gv = ops_half_simd_sum(ag##K) * ep.gate_scale2; \
                 float uv = ops_half_simd_sum(au##K) * ep.up_scale2; \
-                if (sub_lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
+                if (sub_lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
             } while (0)
             GUT8_STORE(0);
             GUT8_STORE(1);
@@ -9450,7 +9569,7 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
         #define GUM_ST8(K) do { \
             float gv = simd_sum(ag##K) * ep.gate_scale2; \
             float uv = simd_sum(au##K) * ep.up_scale2; \
-            if (lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
+            if (lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
         } while (0)
         GUM_ST8(0);
         if (n > 1u) { GUM_ST8(1); }
@@ -9477,6 +9596,7 @@ kernel void ops_moe_grouped_down_t8(device const half *mid [[buffer(0)]],
                                     uint tid [[thread_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
     if (tgid.y >= n_bkts) return;
     OpsMoeBucket bk = buckets[tgid.y];
@@ -9493,7 +9613,7 @@ kernel void ops_moe_grouped_down_t8(device const half *mid [[buffer(0)]],
         uint s = sorted_slots[bk.start + tid];
         s_tg[tid] = s;
         m_tg[tid] = s * cols4;
-        sc_tg[tid] = top_wts[s] * ep.down_scale2;
+        sc_tg[tid] = top_wts[s] * ep.down_scale2 * mid_inv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -10980,6 +11100,7 @@ static inline void ops_moe_gu_64x64_impl(device half *x_sorted,
                                          device const uint *bucket_meta,
                                          threadgroup half (&W_tg)[2][64 * 32],
                                          uint2 tgid, uint tid) {
+    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
     if (tgid.y >= n_bkts) return;
     uint n0 = tgid.x * 64u;
@@ -11062,7 +11183,7 @@ static inline void ops_moe_gu_64x64_impl(device half *x_sorted,
                 ulong moff = ulong(bk.start + m) * p.inter + n0 + c;
                 float gv = float(mid_sorted[moff]);
                 float uv = acc[i] * ep.up_scale2;
-                mid_sorted[moff] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap));
+                mid_sorted[moff] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
         }
     }
@@ -11250,6 +11371,9 @@ static inline void ops_moe_dn_64x64_impl(device half *mid_sorted,
                                          device const uint *bucket_meta,
                                          threadgroup half (&W_tg)[2][64 * 32],
                                          uint2 tgid, uint tid) {
+    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
+    bool f32_out = (p.fuse_flags & 64u) != 0u;
+    device float *slot_out_f = reinterpret_cast<device float *>(slot_out);
     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
     if (tgid.y >= n_bkts) return;
     uint n0 = tgid.x * 64u;
@@ -11299,7 +11423,10 @@ static inline void ops_moe_dn_64x64_impl(device half *mid_sorted,
                 uint c = uint(idx[0]);
                 uint m = uint(idx[1]);
                 if (m < n && n0 + c < p.hidden) {
-                    slot_out[ulong(bk.start + m) * p.hidden + n0 + c] = half(acc[i] * ep.down_scale2);
+                    ulong dst = ulong(bk.start + m) * p.hidden + n0 + c;
+                    float v = acc[i] * (ep.down_scale2 * mid_inv);
+                    if (f32_out) slot_out_f[dst] = v;
+                    else         slot_out[dst] = half(v);
                 }
             }
         }
@@ -11312,7 +11439,10 @@ static inline void ops_moe_dn_64x64_impl(device half *mid_sorted,
                 uint m = uint(idx[1]);
                 if (m < n && n0 + c < p.hidden) {
                     uint sl = sorted_slots[bk.start + m];
-                    slot_out[ulong(sl) * p.hidden + n0 + c] = half(acc[i] * (top_wts[sl] * ep.down_scale2));
+                    ulong dst = ulong(sl) * p.hidden + n0 + c;
+                    float v = acc[i] * (top_wts[sl] * ep.down_scale2 * mid_inv);
+                    if (f32_out) slot_out_f[dst] = v;
+                    else         slot_out[dst] = half(v);
                 }
             }
         }
@@ -11556,6 +11686,7 @@ static inline void ops_moe_gu_nax16_f32_impl(device const uchar *x_raw,
         }
     }
 
+    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < acc_g.get_capacity(); ++i) {
         if (acc_g.is_valid_element(i)) {
@@ -11566,7 +11697,7 @@ static inline void ops_moe_gu_nax16_f32_impl(device const uchar *x_raw,
                 float gv = acc_g[i] * ep.gate_scale2;
                 float uv = acc_u[i] * ep.up_scale2;
                 mid[ulong(s_tg[m]) * p.inter + n0 + c] =
-                    half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap));
+                    half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
             }
         }
     }
@@ -11605,7 +11736,8 @@ static inline void ops_moe_dn_nax16_f32_impl(device const half *mid,
         my_m = my_s * cols4;
         if (c4 == 0u) {
             s_tg[r] = my_s;
-            sc_tg[r] = top_wts[my_s] * ep.down_scale2;
+            float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
+            sc_tg[r] = top_wts[my_s] * ep.down_scale2 * mid_inv;
         }
     }
 
@@ -16164,5 +16296,218 @@ kernel void ops_swiglu_mul_xh(device const float4 *gate [[buffer(0)]],
     if ((p.z & 2u) != 0u) {
         float gs = ops_half_simd_sum((z.x + z.y) + (z.z + z.w));
         if (sub_lane == 0u) out_xsum[ulong(t) * ng + g] = gs;
+    }
+}
+
+// Laguna per-head RMSNorm + partial/full half-split RoPE via precomputed inv_freq.
+// p.pad0 = rotary_dim; inv_freq has rotary_dim/2 entries.
+kernel void ops_qk_norm_rope_laguna(device float *buf [[buffer(0)]],
+                                    device const float *gamma [[buffer(1)]],
+                                    device const float *inv_freq [[buffer(2)]],
+                                    constant OpsQkRopeParams &p [[buffer(3)]],
+                                    uint2 tgid [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.count || p.head_dim == 0u) return;
+    ulong base = (ulong(t) * p.n_heads + h) * p.head_dim;
+    float sq = 0.0f;
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+        float v = buf[base + d];
+        sq += v * v;
+    }
+    float inv = (p.has_norm != 0u) ? rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps) : 1.0f;
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+        buf[base + d] *= inv * ((p.has_norm != 0u) ? gamma[d] : 1.0f);
+    }
+    uint rotary = p.pad0;
+    uint half_rot = rotary >> 1;
+    if (rotary >= 2u && rotary <= p.head_dim && (rotary & 1u) == 0u) {
+        float pos = float(p.base_pos + t);
+        float mscale = (p.rope_theta > 0.0f) ? p.rope_theta : 1.0f;
+        for (uint d = lane; d < half_rot; d += 32u) {
+            float a = buf[base + d] * mscale;
+            float b = buf[base + half_rot + d] * mscale;
+            float ang = pos * inv_freq[d];
+            float sn = sin(ang);
+            float cs = cos(ang);
+            buf[base + d] = a * cs - b * sn;
+            buf[base + half_rot + d] = b * cs + a * sn;
+        }
+    }
+}
+
+// Laguna per-head attention output gating: out[t,h,d] *= softplus(gate[t,h]).
+kernel void ops_softplus_head_gate(device float *out [[buffer(0)]],
+                                   device const float *gate [[buffer(1)]],
+                                   constant OpsQkRopeParams &p [[buffer(2)]],
+                                   uint2 tgid [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.count || p.head_dim == 0u) return;
+    float g = gate[ulong(t) * p.n_heads + h];
+    float sp = (g > 20.0f) ? g : log(1.0f + exp(g));
+    ulong base = (ulong(t) * p.n_heads + h) * p.head_dim;
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+        out[base + d] *= sp;
+    }
+}
+
+// Laguna attention-output softplus per-head gate + FP16 x_h / FP32 group-64 x_sum prep.
+// Writes gated FP32 attn back in place (fallback-friendly), plus half x_h and x_sum in one launch.
+kernel void ops_softplus_prep_xh(device float *attn [[buffer(0)]],
+                                 device const float *gate [[buffer(1)]],
+                                 device half *out_h [[buffer(2)]],
+                                 device float *out_sum [[buffer(3)]],
+                                 constant OpsQkRopeParams &p [[buffer(4)]],
+                                 uint2 tgid [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint g = tgid.x;
+    uint t = tgid.y;
+    if (t >= p.count || p.head_dim == 0u) return;
+    uint gph = p.head_dim >> 6;
+    if (gph == 0u) return;
+    uint ng = p.n_heads * gph;
+    if (g >= ng) return;
+    uint head = g / gph;
+    float gv = gate[ulong(t) * p.n_heads + head];
+    float sp = (gv > 20.0f) ? gv : log(1.0f + exp(gv));
+    ulong base2 = (ulong(t) * ng + g) * 32u + lane;
+    device const float2 *src = reinterpret_cast<device const float2 *>(attn);
+    device float2 *dst = reinterpret_cast<device float2 *>(attn);
+    device half2 *xh = reinterpret_cast<device half2 *>(out_h);
+    float2 v = src[base2];
+    v.x *= sp;
+    v.y *= sp;
+    dst[base2] = v;
+    xh[base2] = half2(v.x, v.y);
+    float s = simd_sum(v.x + v.y);
+    if (lane == 0u) out_sum[ulong(t) * ng + g] = s;
+}
+
+struct OpsLagunaKvParams {
+    uint count;
+    uint nq;
+    uint nk;
+    uint head_dim;
+    uint base_pos;
+    uint rotary_dim;
+    uint sliding;
+    uint kv_cap;
+    float eps;
+    float mscale;
+};
+
+// Laguna fused Q RMSNorm+RoPE, K RMSNorm+RoPE, V copy -> FP16 KV cache write (1 launch/layer).
+kernel void ops_qk_norm_rope_kv_laguna(device float *q [[buffer(0)]],
+                                       device const float *k_in [[buffer(1)]],
+                                       device const float *v_in [[buffer(2)]],
+                                       device const float *q_gamma [[buffer(3)]],
+                                       device const float *k_gamma [[buffer(4)]],
+                                       device const float *inv_freq [[buffer(5)]],
+                                       device half *k_cache [[buffer(6)]],
+                                       device half *v_cache [[buffer(7)]],
+                                       constant OpsLagunaKvParams &p [[buffer(8)]],
+                                       uint2 tgid [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    uint h_idx = tgid.x;
+    uint t = tgid.y;
+    uint hd = p.head_dim;
+    if (h_idx >= p.nq + p.nk || t >= p.count || hd == 0u || hd > 256u || (hd & 1u) != 0u) return;
+    uint elems = (hd + 31u) / 32u;
+    uint half_rot = p.rotary_dim >> 1;
+    uint rot_steps = (half_rot + 31u) / 32u;
+    float pos = float(p.base_pos + t);
+
+    if (h_idx < p.nq) {
+        ulong base = (ulong(t) * p.nq + h_idx) * hd;
+        float val[8] = {};
+        float sq = 0.0f;
+        for (uint e = 0u; e < elems; ++e) {
+            uint d = e * 32u + lane;
+            if (d < hd) {
+                float v = q[base + d];
+                val[e] = v;
+                sq += v * v;
+            }
+        }
+        float inv = rsqrt(simd_sum(sq) / float(hd) + p.eps);
+        for (uint e = 0u; e < elems; ++e) {
+            uint d = e * 32u + lane;
+            if (d < hd) {
+                float v = val[e] * inv * q_gamma[d];
+                if (d < p.rotary_dim) v *= p.mscale;
+                val[e] = v;
+            }
+        }
+        for (uint e = 0u; e < rot_steps; ++e) {
+            uint d = e * 32u + lane;
+            if (d < half_rot) {
+                uint eb = (half_rot >> 5) + e;
+                float a = val[e];
+                float b = val[eb];
+                float ang = pos * inv_freq[d];
+                float sn = sin(ang);
+                float cs = cos(ang);
+                val[e] = a * cs - b * sn;
+                val[eb] = b * cs + a * sn;
+            }
+        }
+        for (uint e = 0u; e < elems; ++e) {
+            uint d = e * 32u + lane;
+            if (d < hd) q[base + d] = val[e];
+        }
+        return;
+    }
+
+    uint kh = h_idx - p.nq;
+    uint slot_pos = p.base_pos + t;
+    uint slot = (p.sliding > 0u) ? (slot_pos & (p.kv_cap - 1u)) : slot_pos;
+    if (slot >= p.kv_cap) return;
+    ulong src_off = (ulong(t) * p.nk + kh) * hd;
+    ulong dst_off = (ulong(slot) * p.nk + kh) * hd;
+    float kval[8] = {};
+    float vval[8] = {};
+    float ksq = 0.0f;
+    for (uint e = 0u; e < elems; ++e) {
+        uint d = e * 32u + lane;
+        if (d < hd) {
+            float kv = k_in[src_off + d];
+            kval[e] = kv;
+            ksq += kv * kv;
+            vval[e] = v_in[src_off + d];
+        }
+    }
+    float kinv = rsqrt(simd_sum(ksq) / float(hd) + p.eps);
+    for (uint e = 0u; e < elems; ++e) {
+        uint d = e * 32u + lane;
+        if (d < hd) {
+            float v = kval[e] * kinv * k_gamma[d];
+            if (d < p.rotary_dim) v *= p.mscale;
+            kval[e] = v;
+        }
+    }
+    for (uint e = 0u; e < rot_steps; ++e) {
+        uint d = e * 32u + lane;
+        if (d < half_rot) {
+            uint eb = (half_rot >> 5) + e;
+            float a = kval[e];
+            float b = kval[eb];
+            float ang = pos * inv_freq[d];
+            float sn = sin(ang);
+            float cs = cos(ang);
+            kval[e] = a * cs - b * sn;
+            kval[eb] = b * cs + a * sn;
+        }
+    }
+    device half *kd = k_cache + dst_off;
+    device half *vd = v_cache + dst_off;
+    for (uint e = 0u; e < elems; ++e) {
+        uint d = e * 32u + lane;
+        if (d < hd) {
+            kd[d] = half(clamp(kval[e], -65504.0f, 65504.0f));
+            vd[d] = half(clamp(vval[e], -65504.0f, 65504.0f));
+        }
     }
 }

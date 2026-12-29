@@ -345,6 +345,10 @@ enum {
     OpsOpPostPreNormXh        = 38,
     OpsOpSwigluToXh           = 39,
     OpsOpAffine4Swiglu        = 40,
+    OpsOpQkNormRopeLaguna     = 41,
+    OpsOpSoftplusHeadGate     = 42,
+    OpsOpSoftplusPrepXh       = 43,
+    OpsOpQkNormRopeKvLaguna   = 44,
 };
 
 typedef struct {
@@ -436,6 +440,19 @@ typedef struct {
 } OpsAff4GreedyParams;
 
 typedef struct {
+    uint32_t count;
+    uint32_t nq;
+    uint32_t nk;
+    uint32_t head_dim;
+    uint32_t base_pos;
+    uint32_t rotary_dim;
+    uint32_t sliding;
+    uint32_t kv_cap;
+    float eps;
+    float mscale;
+} OpsLagunaKvParams;
+
+typedef struct {
     uint32_t op;
     uint32_t flags;
     uint32_t count;
@@ -465,6 +482,7 @@ typedef struct {
         OpsMoeRunLoraParams moe_run_lora;
         OpsQkRopeKvParams qk_rope_kv;
         OpsPostPreNormXhParams post_pre;
+        OpsLagunaKvParams laguna_kv;
     } p;
 } OpsCmd;
 
@@ -631,6 +649,10 @@ typedef struct {
     id<MTLComputePipelineState> moe_lora_w2_add;
     id<MTLComputePipelineState> moe_gate_up_act_lora;
     id<MTLComputePipelineState> qk_norm_rope;
+    id<MTLComputePipelineState> qk_norm_rope_laguna;
+    id<MTLComputePipelineState> softplus_head_gate;
+    id<MTLComputePipelineState> softplus_prep_xh;
+    id<MTLComputePipelineState> qk_norm_rope_kv_laguna;
     id<MTLComputePipelineState> swiglu_mul;
     id<MTLComputePipelineState> add_resid;
     id<MTLComputePipelineState> conv_hist;
@@ -699,11 +721,11 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"ops_moe_gu_mxfp8_s2", @"ops_moe_dn_mxfp8_s2", @"ops_moe_gu_mxfp8_s4", @"ops_moe_dn_mxfp8_s4", @"ops_moe_gu_mxfp8_s8", @"ops_moe_dn_mxfp8_s8", @"ops_moe_gu_mxfp8_s16", @"ops_moe_dn_mxfp8_s16",
         @"ops_moe_slot_reduce", @"ops_moe_slot_reduce_conv",
         @"ops_logit_softcap_greedy",
-        @"ops_mix_rms_norm", @"ops_qk_norm_rope", @"ops_swiglu_mul", @"ops_add_resid",
+        @"ops_mix_rms_norm", @"ops_qk_norm_rope", @"ops_qk_norm_rope_laguna", @"ops_softplus_head_gate", @"ops_softplus_prep_xh", @"ops_swiglu_mul", @"ops_add_resid",
         @"ops_conv_hist", @"ops_conv_hist_restore_batch", @"ops_tree_accept_kv_batch", @"ops_affine4_batch_head", @"ops_f32_to_f16",
         @"ops_dspark_rnn_step", @"ops_dspark_fold_argmax", @"ops_argmax_reduce_to_tok",
         @"ops_f32_to_half_sum",
-        @"ops_qk_rope_kv_write", @"ops_post_pre_norm_xh", @"ops_swiglu_mul_xh",
+        @"ops_qk_rope_kv_write", @"ops_qk_norm_rope_kv_laguna", @"ops_post_pre_norm_xh", @"ops_swiglu_mul_xh",
         @"prefill_f32_to_half_sum", @"prefill_dense_gemm",
         @"ops_lora_a", @"ops_lora_b_add", @"ops_moe_lora_a", @"ops_moe_lora_w2_add", @"ops_moe_gate_up_act_lora"
     };
@@ -734,11 +756,11 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->moe_gu_mxfp8_s2, &st->moe_dn_mxfp8_s2, &st->moe_gu_mxfp8_s4, &st->moe_dn_mxfp8_s4, &st->moe_gu_mxfp8_s8, &st->moe_dn_mxfp8_s8, &st->moe_gu_mxfp8_s16, &st->moe_dn_mxfp8_s16,
         &st->moe_slot_reduce, &st->moe_slot_reduce_conv,
         &st->logit_softcap_greedy,
-        &st->mix_rms_norm, &st->qk_norm_rope, &st->swiglu_mul, &st->add_resid,
+        &st->mix_rms_norm, &st->qk_norm_rope, &st->qk_norm_rope_laguna, &st->softplus_head_gate, &st->softplus_prep_xh, &st->swiglu_mul, &st->add_resid,
         &st->conv_hist, &st->conv_hist_restore_batch, &st->tree_accept_kv_batch, &st->affine4_batch_head, &st->f32_to_f16,
         &st->dspark_rnn_step, &st->dspark_fold_argmax, &st->argmax_reduce_to_tok,
         &st->ops_f32_to_half_sum,
-        &st->qk_rope_kv_write, &st->post_pre_norm_xh, &st->swiglu_mul_xh,
+        &st->qk_rope_kv_write, &st->qk_norm_rope_kv_laguna, &st->post_pre_norm_xh, &st->swiglu_mul_xh,
         &st->f32_to_half_sum, &st->prefill_dense_gemm,
         &st->lora_a, &st->lora_b_add, &st->moe_lora_a, &st->moe_lora_w2_add, &st->moe_gate_up_act_lora
     };
@@ -1825,6 +1847,19 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             HZ_IN(0); HZ_OUT(0);
             if (c->p.qk_rope.has_norm == 1u) HZ_IN(1);
             if (c->b[2].buf) HZ_IN(2);
+            break;
+        case OpsOpQkNormRopeLaguna:
+            HZ_IN(0); HZ_OUT(0); HZ_IN(1); HZ_IN(2);
+            break;
+        case OpsOpSoftplusHeadGate:
+            HZ_IN(0); HZ_OUT(0); HZ_IN(1);
+            break;
+        case OpsOpSoftplusPrepXh:
+            HZ_IN(0); HZ_OUT(0); HZ_IN(1); HZ_OUT(2); HZ_OUT(3);
+            break;
+        case OpsOpQkNormRopeKvLaguna:
+            HZ_IN(0); HZ_OUT(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_IN(4); HZ_IN(5);
+            HZ_OUT(6); HZ_OUT(7);
             break;
         case OpsOpSwigluMul:
             HZ_IN(0); HZ_IN(1); HZ_OUT(2);
@@ -4063,6 +4098,78 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     if (tm) [enc setBuffer:tm offset:c->b[2].off atIndex:3];
                     else    [enc setBytes:&kOpsZeroTreeMeta length:sizeof(kOpsZeroTreeMeta) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    break;
+                }
+                case OpsOpQkNormRopeLaguna: {
+                    id<MTLBuffer> xb = ops_buf(c->b[0]);
+                    id<MTLBuffer> gb = ops_buf(c->b[1]);
+                    id<MTLBuffer> fb = ops_buf(c->b[2]);
+                    if (!xb || !fb) OPS_FAIL(@"OpsQkNormRopeLaguna missing buffer");
+                    [enc setComputePipelineState:st->qk_norm_rope_laguna];
+                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:gb offset:c->b[1].buf ? c->b[1].off : 0 atIndex:1];
+                    [enc setBuffer:fb offset:c->b[2].off atIndex:2];
+                    [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    break;
+                }
+                case OpsOpSoftplusHeadGate: {
+                    id<MTLBuffer> xb = ops_buf(c->b[0]);
+                    id<MTLBuffer> gb = ops_buf(c->b[1]);
+                    if (!xb || !gb) OPS_FAIL(@"OpsSoftplusHeadGate missing buffer");
+                    [enc setComputePipelineState:st->softplus_head_gate];
+                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:gb offset:c->b[1].off atIndex:1];
+                    [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    break;
+                }
+                case OpsOpSoftplusPrepXh: {
+                    id<MTLBuffer> xb = ops_buf(c->b[0]);
+                    id<MTLBuffer> gb = ops_buf(c->b[1]);
+                    id<MTLBuffer> xh = ops_buf(c->b[2]);
+                    id<MTLBuffer> xs = ops_buf(c->b[3]);
+                    if (!xb || !gb || !xh || !xs) OPS_FAIL(@"OpsSoftplusPrepXh missing buffer");
+                    uint32_t ng = c->p.qk_rope.n_heads * (c->p.qk_rope.head_dim >> 6);
+                    [enc setComputePipelineState:st->softplus_prep_xh];
+                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:gb offset:c->b[1].off atIndex:1];
+                    [enc setBuffer:xh offset:c->b[2].off atIndex:2];
+                    [enc setBuffer:xs offset:c->b[3].off atIndex:3];
+                    [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(ng, c->p.qk_rope.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    prepped_xh_buf = xh;
+                    prepped_xh_off = c->b[2].off;
+                    prepped_xs_buf = xs;
+                    prepped_xs_off = c->b[3].off;
+                    break;
+                }
+                case OpsOpQkNormRopeKvLaguna: {
+                    id<MTLBuffer> qb = ops_buf(c->b[0]);
+                    id<MTLBuffer> ki = ops_buf(c->b[1]);
+                    id<MTLBuffer> vi = ops_buf(c->b[2]);
+                    id<MTLBuffer> qg = ops_buf(c->b[3]);
+                    id<MTLBuffer> kg = ops_buf(c->b[4]);
+                    id<MTLBuffer> invf = ops_buf(c->b[5]);
+                    id<MTLBuffer> kc = ops_buf(c->b[6]);
+                    id<MTLBuffer> vc = ops_buf(c->b[7]);
+                    if (!qb || !ki || !vi || !qg || !kg || !invf || !kc || !vc)
+                        OPS_FAIL(@"OpsQkNormRopeKvLaguna missing buffer");
+                    [enc setComputePipelineState:st->qk_norm_rope_kv_laguna];
+                    [enc setBuffer:qb offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:ki offset:c->b[1].off atIndex:1];
+                    [enc setBuffer:vi offset:c->b[2].off atIndex:2];
+                    [enc setBuffer:qg offset:c->b[3].off atIndex:3];
+                    [enc setBuffer:kg offset:c->b[4].off atIndex:4];
+                    [enc setBuffer:invf offset:c->b[5].off atIndex:5];
+                    [enc setBuffer:kc offset:c->b[6].off atIndex:6];
+                    [enc setBuffer:vc offset:c->b[7].off atIndex:7];
+                    [enc setBytes:&c->p.laguna_kv length:sizeof(c->p.laguna_kv) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(c->p.laguna_kv.nq + c->p.laguna_kv.nk, c->p.laguna_kv.count, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     break;
                 }

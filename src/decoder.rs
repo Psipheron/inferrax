@@ -2,6 +2,7 @@ use crate::{
     Checkpoint,
     deepseek::{DeepSeek, DeepSeekPromptSnap},
     inkling2::{Inkling2, Inkling2PromptSnap},
+    laguna::Laguna,
     mistral5::{Mistral5, Mistral5PromptSnap},
     muse_glimmer::{MuseGlimmer, MuseGlimmerPromptSnap},
     qwen4::{Qwen4, Qwen4PromptSnap},
@@ -27,6 +28,7 @@ pub(crate) mod state_kind {
     pub(crate) const QWEN4: u32 = 5;
     pub(crate) const QWEN35: u32 = 6;
     pub(crate) const MISTRAL5: u32 = 7;
+    pub(crate) const LAGUNA: u32 = 8;
 }
 
 /// Complete, self-contained decoder state at `pos` for the persistent SSD
@@ -86,6 +88,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
 enum State {
     DeepSeek(DeepSeek),
     Inkling2(Inkling2),
+    Laguna(Laguna),
     MuseGlimmer(MuseGlimmer),
     Qwen35(Qwen35),
     Qwen4(Qwen4),
@@ -142,6 +145,7 @@ impl Checkpoint {
                 State::Inkling2(Inkling2::new(self)?)
             }
             "muse_glimmer" | "muse_glimmer_text" => State::MuseGlimmer(MuseGlimmer::new(self)?),
+            "laguna" => State::Laguna(Laguna::new(self)?),
             "deepseek_v41"
             | "deepseek_v41_text"
             | "deepseek_v3"
@@ -155,6 +159,7 @@ impl Checkpoint {
             State::DeepSeek(s) => s.vocab_size(),
             State::Inkling2(s) => s.vocab_size(),
             State::MuseGlimmer(s) => s.vocab_size(),
+            State::Laguna(s) => s.vocab_size(),
             _ => vocab,
         };
         let limit = match &mut state {
@@ -195,6 +200,18 @@ impl Checkpoint {
                     cap
                 }
             }
+            State::Laguna(s) => {
+                let cap = model_max.min(s.context_limit());
+                if let Some(req) = max_model_len {
+                    if req > cap {
+                        return Err(format!("max_model_len {req} exceeds Laguna context limit {cap}"));
+                    }
+                    s.set_context_limit(req);
+                    req
+                } else {
+                    cap
+                }
+            }
         };
         Ok(Decoder { checkpoint: self, state, vocab, position: Some(0), limit, multimodal: None })
     }
@@ -229,6 +246,7 @@ impl Decoder<'_> {
             State::MuseGlimmer(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::MuseGlimmer),
             State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
             State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
+            State::Laguna(_) => None,
         }
     }
 
@@ -247,6 +265,7 @@ impl Decoder<'_> {
             State::MuseGlimmer(s) => (state_kind::MUSE_GLIMMER, s.export_state(c, pos)?),
             State::Qwen4(s) => (state_kind::QWEN4, s.export_state(c, pos)?),
             State::Qwen35(s) => (state_kind::QWEN35, s.export_state(c, pos)?),
+            State::Laguna(_) => return None,
         };
         Some(StateExport { kind, pos, meta, bufs })
     }
@@ -267,6 +286,7 @@ impl Decoder<'_> {
             (State::MuseGlimmer(s), state_kind::MUSE_GLIMMER) => s.import_state(c, pos, meta, bufs),
             (State::Qwen4(s), state_kind::QWEN4) => s.import_state(c, pos, meta, bufs),
             (State::Qwen35(s), state_kind::QWEN35) => s.import_state(c, pos, meta, bufs),
+            (State::Laguna(_), _) => false,
             _ => false,
         };
         if ok {
@@ -326,6 +346,7 @@ impl Decoder<'_> {
             State::MuseGlimmer(_) => state_kind::MUSE_GLIMMER,
             State::Qwen4(_) => state_kind::QWEN4,
             State::Qwen35(_) => state_kind::QWEN35,
+            State::Laguna(_) => state_kind::LAGUNA,
         }
     }
 
@@ -374,6 +395,7 @@ impl Decoder<'_> {
             (State::MuseGlimmer(s), PromptSnapshot::MuseGlimmer(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
             (State::Qwen4(s), PromptSnapshot::Qwen4(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
             (State::Qwen35(s), PromptSnapshot::Qwen35(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
+            (State::Laguna(_), _) => false,
             _ => false,
         };
         if ok {
@@ -394,7 +416,7 @@ impl Decoder<'_> {
             State::Inkling2(s) => State::Inkling2(s.clone_live(self.checkpoint, pos)?),
             State::MuseGlimmer(s) => State::MuseGlimmer(s.clone_live(self.checkpoint, pos)?),
             State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
-            State::Mistral5(_) | State::Qwen35(_) => return None,
+            State::Mistral5(_) | State::Qwen35(_) | State::Laguna(_) => return None,
         };
         Some(Self {
             checkpoint: self.checkpoint,
@@ -433,6 +455,13 @@ impl Decoder<'_> {
             let start = end - tokens.len();
             let State::MuseGlimmer(s) = &mut self.state else { unreachable!() };
             let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true)?;
+            return self.finish_projection(end, logits);
+        }
+        if matches!(self.state, State::Laguna(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::Laguna(s) = &mut self.state else { unreachable!() };
+            let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true, false)?;
             return self.finish_projection(end, logits);
         }
         let (end, hidden) = self.forward_chunk(tokens)?;
@@ -900,6 +929,7 @@ impl Decoder<'_> {
             State::Qwen35(s) => s.head.as_str(),
             State::Qwen4(s) => s.head,
             State::Mistral5(_) => "language_model.lm_head",
+            State::Laguna(_) => "language_model.lm_head",
         }
     }
 
@@ -938,6 +968,14 @@ impl Decoder<'_> {
             self.finish_advance(end);
             return Ok(());
         }
+        if matches!(self.state, State::Laguna(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::Laguna(s) = &mut self.state else { unreachable!() };
+            s.advance_tokens(self.checkpoint, tokens, start)?;
+            self.finish_advance(end);
+            return Ok(());
+        }
         let (end, _) = self.forward_chunk(tokens)?;
         self.finish_advance(end);
         Ok(())
@@ -953,7 +991,7 @@ impl Decoder<'_> {
         }
         let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
         match &self.state {
-            State::DeepSeek(_) | State::Inkling2(_) | State::MuseGlimmer(_) | State::Qwen35(_) => (),
+            State::DeepSeek(_) | State::Inkling2(_) | State::MuseGlimmer(_) | State::Qwen35(_) | State::Laguna(_) => (),
             State::Qwen4(s) => s.check_position(end - 1)?,
             State::Mistral5(s) => s.check_position(end - 1)?,
         }
@@ -1017,6 +1055,16 @@ impl Decoder<'_> {
                 capture_layers,
             )?;
             return Ok((end, Vec::new(), captured, pre_tok));
+        }
+        if matches!(self.state, State::Laguna(_)) {
+            if capture_layers.is_some() {
+                return Err("target capture is not supported for Laguna".into());
+            }
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::Laguna(s) = &mut self.state else { unreachable!() };
+            let (_, pre_tok) = s.forward_tokens(self.checkpoint, tokens, start, false, emit_greedy)?;
+            return Ok((end, Vec::new(), Vec::new(), pre_tok));
         }
         if capture_layers.is_some() {
             return Err("DFlash2 target capture requires Qwen4, Inkling2, or MuseGlimmer".into());

@@ -11,6 +11,7 @@ pub mod harness;
 pub mod hf;
 mod inkling2;
 pub mod kv_store;
+mod laguna;
 mod linear;
 mod lora;
 mod prism;
