@@ -1254,6 +1254,79 @@ kernel void dflash_rms_norm(device const float *x [[buffer(0)]],
     }
 }
 
+struct DFlashAuxNormShape {
+    uint count, hidden, num_captures, out_f16;
+    float eps;
+};
+
+kernel void dflash_aux_norm(device const float *x [[buffer(0)]],
+                            device const ushort *gammas [[buffer(1)]],
+                            device uchar *y_raw [[buffer(2)]],
+                            constant DFlashAuxNormShape &s [[buffer(3)]],
+                            uint gid [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint size [[threads_per_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint row = gid / s.num_captures;
+    uint cap = gid % s.num_captures;
+    if (row >= s.count || cap >= s.num_captures) return;
+    ulong slice_off = (ulong(row) * s.num_captures + cap) * s.hidden;
+    device const float *xr = x + slice_off;
+    device const ushort *g = gammas + ulong(cap) * s.hidden;
+    threadgroup float partials[16];
+    uint nsg = size / 32u;
+    float ss = 0.0f;
+    for (uint i = tid; i < s.hidden; i += size) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) partials[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float total = simd_sum(lane < nsg ? partials[lane] : 0.0f);
+        if (lane == 0u) partials[0] = rsqrt(total / float(s.hidden) + s.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = partials[0];
+    if (s.out_f16) {
+        device half *yh = reinterpret_cast<device half *>(y_raw) + slice_off;
+        for (uint i = tid; i < s.hidden; i += size) {
+            yh[i] = half(clamp(xr[i] * inv * dflash_bf16(g[i]), -65504.0f, 65504.0f));
+        }
+    } else {
+        device float *yf = reinterpret_cast<device float *>(y_raw) + slice_off;
+        for (uint i = tid; i < s.hidden; i += size) {
+            yf[i] = xr[i] * inv * dflash_bf16(g[i]);
+        }
+    }
+}
+
+struct DFlashGateShape {
+    uint block_len, nq, hd, out_f16;
+};
+
+kernel void dflash_gate(device uchar *out_raw [[buffer(0)]],
+                        device const float *gate [[buffer(1)]],
+                        constant DFlashGateShape &s [[buffer(2)]],
+                        uint gid [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    uint b = gid / s.nq;
+    uint h = gid % s.nq;
+    if (b >= s.block_len || h >= s.nq) return;
+    float gv = gate[ulong(b) * s.nq + h];
+    float sp = (gv > 20.0f) ? gv : log(1.0f + exp(gv));
+    ulong base = (ulong(b) * s.nq + h) * s.hd;
+    if (s.out_f16) {
+        device half *o = reinterpret_cast<device half *>(out_raw) + base;
+        for (uint d = lane; d < s.hd; d += 32u) o[d] = half(float(o[d]) * sp);
+    } else {
+        device float *o = reinterpret_cast<device float *>(out_raw) + base;
+        for (uint d = lane; d < s.hd; d += 32u) o[d] *= sp;
+    }
+}
+
 struct DFlashConvShape {
     uint hidden, length, ks, group_size, set, add_residual, out_f16;
 };

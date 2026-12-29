@@ -41,6 +41,7 @@ struct NativeConfig {
     selector_rank: u32,
     selector_top_k: u32,
     causal: u32,
+    laguna: u32,
     weight_bits: u32,
     weight_format: u32,
     valid_vocab: u32,
@@ -66,6 +67,7 @@ struct NativeLayerOffsets {
     gate_proj: usize,
     up_proj: usize,
     down_proj: usize,
+    g_proj: usize,
     ts_attn_kproj: f32,
     ts_mlp_kproj: f32,
     ts_q_proj: f32,
@@ -75,6 +77,7 @@ struct NativeLayerOffsets {
     ts_gate_proj: f32,
     ts_up_proj: f32,
     ts_down_proj: f32,
+    ts_g_proj: f32,
 }
 
 #[repr(C)]
@@ -83,6 +86,7 @@ struct NativeWeightsLayout {
     hidden_norm: usize,
     final_norm: usize,
     selector_proj: usize,
+    aux_norms: usize,
     ts_fc: f32,
     ts_selector_proj: f32,
     layers: *const NativeLayerOffsets,
@@ -995,6 +999,11 @@ impl DFlash2 {
         let draft_ckpt = unsafe { Checkpoint::open(draft_dir) }?;
         let cfg = &draft_ckpt.config;
         let is_v1_assistant = cfg.get("model_type").and_then(Value::as_str) == Some("muse_glimmer_assistant");
+        let is_laguna = cfg.get("model_type").and_then(Value::as_str) == Some("laguna")
+            || cfg
+                .get("architectures")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("DFlashLagunaForCausalLM")));
         let dflash = cfg.get("dflash_config").filter(|v| v.is_object());
         if dflash.is_none() && !is_v1_assistant {
             return Err("DFlash2 config.json missing dflash_config".into());
@@ -1073,7 +1082,15 @@ impl DFlash2 {
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&id| (id as usize) < vocab_size)
             .ok_or("invalid DFlash2 mask_token_id")?;
-        let causal = cfg.get("is_causal").and_then(Value::as_bool).unwrap_or(false);
+        let causal = if is_laguna {
+            let causal = dcfg.get("causal").and_then(Value::as_bool).unwrap_or(false);
+            if !causal {
+                return Err("Laguna DFlash requires dflash_config.causal=true".into());
+            }
+            true
+        } else {
+            cfg.get("is_causal").and_then(Value::as_bool).unwrap_or(false)
+        };
         let eps = cfg
             .get("rms_norm_eps")
             .and_then(Value::as_f64)
@@ -1136,6 +1153,44 @@ impl DFlash2 {
         let max_valid_tap = if is_inkling_target { target_visits } else { target_visits.saturating_sub(1) };
         if target_layer_ids.iter().any(|&id| id > max_valid_tap) {
             return Err("DFlash2 target_layer_ids exceed target num_hidden_layers".into());
+        }
+        if is_laguna {
+            if target_model_type != "laguna" {
+                return Err(format!("Laguna DFlash requires a Laguna target, got {target_model_type}"));
+            }
+            if target_layer_ids.len() != num_layers as usize {
+                return Err(format!(
+                    "Laguna DFlash target_layer_ids count {} must equal draft num_hidden_layers {num_layers}",
+                    target_layer_ids.len()
+                ));
+            }
+            if !target_layer_ids.windows(2).all(|w| w[0] < w[1]) {
+                return Err("Laguna DFlash target_layer_ids must be strictly increasing".into());
+            }
+            if let Some(n) = dcfg.get("num_target_layers").and_then(Value::as_u64) {
+                if n as usize != target_visits {
+                    return Err(format!(
+                        "Laguna DFlash num_target_layers {n} != target layers {target_visits}"
+                    ));
+                }
+            }
+            if cfg.get("gating").and_then(Value::as_str) != Some("per-head") {
+                return Err("Laguna DFlash requires gating=per-head".into());
+            }
+            if let Some(draft_vocab) = cfg.get("draft_vocab_size").and_then(Value::as_u64) {
+                if draft_vocab as usize != vocab_size || vocab_size != target_vocab {
+                    return Err(format!(
+                        "Laguna DFlash draft_vocab_size {draft_vocab} / vocab {vocab_size} must match target vocab {target_vocab}"
+                    ));
+                }
+            }
+            if let Some(types) = cfg.get("layer_types").and_then(Value::as_array) {
+                if types.len() != num_layers as usize
+                    || types.iter().any(|v| v.as_str() != Some("sliding_attention"))
+                {
+                    return Err("Laguna DFlash requires uniform sliding_attention layer_types".into());
+                }
+            }
         }
         if cfg.get("use_gemma_norm").and_then(Value::as_bool) == Some(true) {
             return Err("DFlash2 use_gemma_norm=true is not supported".into());
@@ -1363,7 +1418,7 @@ impl DFlash2 {
 
         // Borrow zero-copy mmap slices on the main thread, then dequantize + quantize each matrix
         // inside parallel workers (never holding 5+ GiB of simultaneous BF16 buffers in RAM!).
-        let mut mat_jobs: Vec<(RawMatSource<'_>, usize, usize)> = Vec::with_capacity(2 + num_layers as usize * 9);
+        let mut mat_jobs: Vec<(RawMatSource<'_>, usize, usize)> = Vec::with_capacity(2 + num_layers as usize * 10);
         mat_jobs.push((borrow_matrix_src(&["fc", "encoder.fc"], h, concat_dim)?, h, concat_dim));
         if has_selector {
             mat_jobs.push((
@@ -1383,10 +1438,30 @@ impl DFlash2 {
                 mat_jobs.push((RawMatSource::Zeros, dyn_dim, h));
                 mat_jobs.push((RawMatSource::Zeros, dyn_dim, h));
             }
-            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.q_proj")], q_dim, h)?, q_dim, h));
-            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.k_proj")], kv_dim, h)?, kv_dim, h));
-            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.v_proj")], kv_dim, h)?, kv_dim, h));
+            if is_laguna {
+                let qkv_name = p("self_attn.qkv_proj.weight");
+                let (dtype, shape, bytes) = draft_ckpt.raw_tensor(&qkv_name)?;
+                let total_rows = q_dim + 2 * kv_dim;
+                if dtype != Dtype::BF16 || shape != [total_rows, h].as_slice() {
+                    return Err(format!(
+                        "Laguna DFlash {qkv_name} must be BF16 [{total_rows}, {h}], got {dtype:?} {shape:?}"
+                    ));
+                }
+                let row_bytes = h * 2;
+                let q_bytes = q_dim * row_bytes;
+                let kv_bytes = kv_dim * row_bytes;
+                mat_jobs.push((RawMatSource::Bf16(&bytes[..q_bytes]), q_dim, h));
+                mat_jobs.push((RawMatSource::Bf16(&bytes[q_bytes..q_bytes + kv_bytes]), kv_dim, h));
+                mat_jobs.push((RawMatSource::Bf16(&bytes[q_bytes + kv_bytes..]), kv_dim, h));
+            } else {
+                mat_jobs.push((borrow_matrix_src(&[&p("self_attn.q_proj")], q_dim, h)?, q_dim, h));
+                mat_jobs.push((borrow_matrix_src(&[&p("self_attn.k_proj")], kv_dim, h)?, kv_dim, h));
+                mat_jobs.push((borrow_matrix_src(&[&p("self_attn.v_proj")], kv_dim, h)?, kv_dim, h));
+            }
             mat_jobs.push((borrow_matrix_src(&[&p("self_attn.o_proj")], h, q_dim)?, h, q_dim));
+            if is_laguna {
+                mat_jobs.push((borrow_matrix_src(&[&p("self_attn.g_proj")], nq as usize, h)?, nq as usize, h));
+            }
             mat_jobs.push((borrow_matrix_src(&[&p("mlp.gate_proj")], inter, h)?, inter, h));
             mat_jobs.push((borrow_matrix_src(&[&p("mlp.up_proj")], inter, h)?, inter, h));
             mat_jobs.push((borrow_matrix_src(&[&p("mlp.down_proj")], h, inter)?, h, inter));
@@ -1482,6 +1557,18 @@ impl DFlash2 {
         let off_final_norm = push_aligned(&mut blob, &fnorm_bytes);
         let (sel_q, ts_selector_proj) = q_iter.next().unwrap();
         let off_selector_proj = push_aligned(&mut blob, &sel_q);
+        let off_aux_norms = if is_laguna {
+            let n_captures = target_layer_ids.len();
+            let mut aux = Vec::with_capacity(n_captures * h * 2);
+            for i in 0..n_captures {
+                let name = format!("aux_hidden_norms.{i}.weight");
+                let gamma = load_bf16_tensor(&[&name], &[h])?;
+                aux.extend_from_slice(&gamma);
+            }
+            push_aligned(&mut blob, &aux)
+        } else {
+            0
+        };
 
         let identity_base_bf16 = if !has_conv {
             let one = f32_to_bf16_bits(1.0).to_le_bytes();
@@ -1522,6 +1609,12 @@ impl DFlash2 {
             let o_proj = push_aligned(&mut blob, &o_q);
             let q_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("self_attn.q_norm.weight")], &[hd as usize])?);
             let k_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("self_attn.k_norm.weight")], &[hd as usize])?);
+            let (g_proj, ts_g_proj) = if is_laguna {
+                let (g_q, ts) = q_iter.next().unwrap();
+                (push_aligned(&mut blob, &g_q), ts)
+            } else {
+                (0usize, 0.0f32)
+            };
             let (g_q, ts_gate_proj) = q_iter.next().unwrap();
             let gate_proj = push_aligned(&mut blob, &g_q);
             let (u_q, ts_up_proj) = q_iter.next().unwrap();
@@ -1530,9 +1623,9 @@ impl DFlash2 {
             let down_proj = push_aligned(&mut blob, &d_q);
             layers.push(NativeLayerOffsets {
                 input_norm, post_norm, attn_base, attn_kproj, mlp_base, mlp_kproj,
-                q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, gate_proj, up_proj, down_proj,
+                q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, gate_proj, up_proj, down_proj, g_proj,
                 ts_attn_kproj, ts_mlp_kproj, ts_q_proj, ts_k_proj, ts_v_proj, ts_o_proj,
-                ts_gate_proj, ts_up_proj, ts_down_proj,
+                ts_gate_proj, ts_up_proj, ts_down_proj, ts_g_proj,
             });
         }
 
@@ -1553,6 +1646,7 @@ impl DFlash2 {
             selector_rank,
             selector_top_k,
             causal: u32::from(causal),
+            laguna: u32::from(is_laguna),
             weight_bits,
             weight_format: weight_format as u32,
             valid_vocab: valid_vocab_size as u32,
@@ -1564,6 +1658,7 @@ impl DFlash2 {
             hidden_norm: off_hidden_norm,
             final_norm: off_final_norm,
             selector_proj: off_selector_proj,
+            aux_norms: off_aux_norms,
             ts_fc,
             ts_selector_proj,
             layers: layers.as_ptr(),
@@ -4116,4 +4211,260 @@ mod tests {
         let low5 = [0.05f32, 0.05, 0.05, 0.05, 0.05];
         assert_eq!(choose_optimal_depth(&low5, 1, 1.0, 1.0, &model), 1);
     }
+
+    fn cpu_heads_norm_rope(x: &mut [f32], heads: usize, hd: usize, gamma: &[f32],
+                           eps: f32, pos: usize, theta: f32) {
+        for h in 0..heads {
+            let slice = &mut x[h * hd..(h + 1) * hd];
+            let inv = (slice.iter().map(|v| v * v).sum::<f32>() / hd as f32 + eps).sqrt().recip();
+            for (a, &g) in slice.iter_mut().zip(gamma) {
+                *a *= inv * g;
+            }
+            let half = hd / 2;
+            for i in 0..half {
+                let (sn, cs) = (pos as f32 * theta.powf(-(i as f32) / half as f32)).sin_cos();
+                let (a, b) = (slice[i], slice[i + half]);
+                slice[i] = a * cs - b * sn;
+                slice[i + half] = a * sn + b * cs;
+            }
+        }
+    }
+
+    fn cpu_softplus(x: f32) -> f32 {
+        if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
+    }
+
+    #[test]
+    fn metal_dflash2_laguna_matches_cpu_oracle() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("emlx-dflash2-laguna-{}-{id}", std::process::id()));
+        let target_dir = root.join("target");
+        let draft_dir = root.join("draft");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&draft_dir).unwrap();
+
+        let (d, inter, nq, nk, hd, vocab) = (64usize, 128usize, 4usize, 2usize, 16usize, 48usize);
+        let eps = 1e-6_f32;
+        let theta = 500_000.0_f32;
+        let mask_id = 47u32;
+        let window = 128usize;
+
+        let embed_w = vals(vocab * d, 1, 0.25);
+        let head_w = vals(vocab * d, 2, 0.2);
+        fs::write(
+            target_dir.join("config.json"),
+            json!({
+                "model_type": "laguna",
+                "hidden_size": d,
+                "vocab_size": vocab,
+                "num_hidden_layers": 6
+            }).to_string(),
+        ).unwrap();
+        write_safetensors(
+            &target_dir.join("model.safetensors"),
+            &[
+                ("language_model.model.embed_tokens.weight", &[vocab, d], embed_w.clone()),
+                ("language_model.lm_head.weight", &[vocab, d], head_w.clone()),
+            ],
+        );
+
+        let fc = vals(d * (2 * d), 3, 0.12);
+        let h_norm = pos_vals(d, 4);
+        let f_norm = pos_vals(d, 5);
+        let aux_norms = [pos_vals(d, 6), pos_vals(d, 7)];
+        struct LayerW {
+            in_norm: Vec<f32>,
+            post_norm: Vec<f32>,
+            qkv: Vec<f32>,
+            o_proj: Vec<f32>,
+            g_proj: Vec<f32>,
+            q_norm: Vec<f32>,
+            k_norm: Vec<f32>,
+            gate: Vec<f32>,
+            up: Vec<f32>,
+            down: Vec<f32>,
+        }
+        let q_dim = nq * hd;
+        let kv_dim = nk * hd;
+        let total_qkv = q_dim + 2 * kv_dim;
+        let mut lw = Vec::new();
+        let mut st_tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            ("fc.weight".into(), vec![d, 2 * d], fc.clone()),
+            ("hidden_norm.weight".into(), vec![d], h_norm.clone()),
+            ("norm.weight".into(), vec![d], f_norm.clone()),
+            ("aux_hidden_norms.0.weight".into(), vec![d], aux_norms[0].clone()),
+            ("aux_hidden_norms.1.weight".into(), vec![d], aux_norms[1].clone()),
+        ];
+        for l in 0..2 {
+            let s = 20 + l * 30;
+            let w = LayerW {
+                in_norm: pos_vals(d, s),
+                post_norm: pos_vals(d, s + 1),
+                qkv: vals(total_qkv * d, s + 2, 0.10),
+                o_proj: vals(d * q_dim, s + 3, 0.10),
+                g_proj: vals(nq * d, s + 4, 0.15),
+                q_norm: pos_vals(hd, s + 5),
+                k_norm: pos_vals(hd, s + 6),
+                gate: vals(inter * d, s + 7, 0.10),
+                up: vals(inter * d, s + 8, 0.10),
+                down: vals(d * inter, s + 9, 0.10),
+            };
+            let p = |k: &str| format!("layers.{l}.{k}");
+            st_tensors.push((p("input_layernorm.weight"), vec![d], w.in_norm.clone()));
+            st_tensors.push((p("post_attention_layernorm.weight"), vec![d], w.post_norm.clone()));
+            st_tensors.push((p("self_attn.qkv_proj.weight"), vec![total_qkv, d], w.qkv.clone()));
+            st_tensors.push((p("self_attn.o_proj.weight"), vec![d, q_dim], w.o_proj.clone()));
+            st_tensors.push((p("self_attn.g_proj.weight"), vec![nq, d], w.g_proj.clone()));
+            st_tensors.push((p("self_attn.q_norm.weight"), vec![hd], w.q_norm.clone()));
+            st_tensors.push((p("self_attn.k_norm.weight"), vec![hd], w.k_norm.clone()));
+            st_tensors.push((p("mlp.gate_proj.weight"), vec![inter, d], w.gate.clone()));
+            st_tensors.push((p("mlp.up_proj.weight"), vec![inter, d], w.up.clone()));
+            st_tensors.push((p("mlp.down_proj.weight"), vec![d, inter], w.down.clone()));
+            lw.push(w);
+        }
+        fs::write(
+            draft_dir.join("config.json"),
+            json!({
+                "model_type": "laguna",
+                "architectures": ["DFlashLagunaForCausalLM"],
+                "hidden_size": d,
+                "intermediate_size": inter,
+                "num_hidden_layers": 2,
+                "num_attention_heads": nq,
+                "num_key_value_heads": nk,
+                "head_dim": hd,
+                "vocab_size": vocab,
+                "draft_vocab_size": vocab,
+                "rms_norm_eps": eps,
+                "rope_theta": theta,
+                "sliding_window": window,
+                "layer_types": ["sliding_attention", "sliding_attention"],
+                "gating": "per-head",
+                "dflash_config": {
+                    "block_size": 5,
+                    "target_layer_ids": [2, 4],
+                    "num_target_layers": 6,
+                    "mask_token_id": mask_id,
+                    "causal": true
+                }
+            }).to_string(),
+        ).unwrap();
+        let refs: Vec<(&str, &[usize], Vec<f32>)> = st_tensors
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.as_slice(), v.clone()))
+            .collect();
+        write_safetensors(&draft_dir.join("model.safetensors"), &refs);
+
+        let mut target = unsafe { Checkpoint::open(&target_dir) }.unwrap();
+        target.set_shared_cache_bytes(16 << 20);
+        let draft = unsafe { DFlash2::open(&draft_dir, &target) }.unwrap();
+        let mut sess = draft.session().unwrap();
+
+        let mut all_ctx: Vec<Vec<f32>> = Vec::new();
+        for (step, (add_rows, anchor, drafts_req)) in [(70usize, 5u32, 4usize), (4, 11, 3)].into_iter().enumerate() {
+            let batch: Vec<Vec<f32>> = (0..add_rows)
+                .map(|j| vals(2 * d, 100 + step * 100 + j, 0.4))
+                .collect();
+            all_ctx.extend(batch.clone());
+            sess.push_context(&batch).unwrap();
+            let got = draft.propose(&mut sess, &target, "language_model.lm_head", anchor, drafts_req).unwrap();
+
+            // CPU reference for the Laguna DFlash draft block.
+            let mut aux_flat = Vec::with_capacity(all_ctx.len() * 2 * d);
+            for row in &all_ctx {
+                for cap in 0..2 {
+                    let slice = &row[cap * d..(cap + 1) * d];
+                    let inv = (slice.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt().recip();
+                    aux_flat.extend(slice.iter().zip(&aux_norms[cap]).map(|(v, g)| v * inv * g));
+                }
+            }
+            let total_ctx = all_ctx.len();
+            let h_ctx = cpu_norm(&cpu_mm(&aux_flat, &fc, 2 * d), &h_norm, eps);
+            let blk = 1 + drafts_req;
+            let mut x = Vec::with_capacity(blk * d);
+            x.extend_from_slice(&embed_w[anchor as usize * d..(anchor as usize + 1) * d]);
+            for _ in 1..blk {
+                x.extend_from_slice(&embed_w[mask_id as usize * d..(mask_id as usize + 1) * d]);
+            }
+            for w in &lw {
+                let normed_ctx = cpu_norm(&h_ctx, &w.in_norm, eps);
+                let q_w = &w.qkv[..q_dim * d];
+                let k_w = &w.qkv[q_dim * d..(q_dim + kv_dim) * d];
+                let v_w = &w.qkv[(q_dim + kv_dim) * d..];
+                let mut ck = cpu_mm(&normed_ctx, k_w, d);
+                let cv = cpu_mm(&normed_ctx, v_w, d);
+                for t in 0..total_ctx {
+                    cpu_heads_norm_rope(&mut ck[t * kv_dim..(t + 1) * kv_dim], nk, hd, &w.k_norm, eps, t, theta);
+                }
+                let x_norm = cpu_norm(&x, &w.in_norm, eps);
+                let mut qb = cpu_mm(&x_norm, q_w, d);
+                let mut kp = cpu_mm(&x_norm, k_w, d);
+                let vp = cpu_mm(&x_norm, v_w, d);
+                for b in 0..blk {
+                    let pos = total_ctx + b;
+                    cpu_heads_norm_rope(&mut qb[b * q_dim..(b + 1) * q_dim], nq, hd, &w.q_norm, eps, pos, theta);
+                    cpu_heads_norm_rope(&mut kp[b * kv_dim..(b + 1) * kv_dim], nk, hd, &w.k_norm, eps, pos, theta);
+                }
+                let mut gate = cpu_mm(&x_norm, &w.g_proj, d);
+                for g in &mut gate { *g = cpu_softplus(*g); }
+                let mut attn = vec![0.0f32; blk * q_dim];
+                for b in 0..blk {
+                    let q_pos = total_ctx + b;
+                    let ctx_lo = ((q_pos + 1).saturating_sub(window)).min(total_ctx);
+                    for h in 0..nq {
+                        let kvh = h / (nq / nk);
+                        let qh = &qb[b * q_dim + h * hd..b * q_dim + (h + 1) * hd];
+                        let mut scores = Vec::new();
+                        for c in ctx_lo..total_ctx {
+                            let kh = &ck[c * kv_dim + kvh * hd..c * kv_dim + (kvh + 1) * hd];
+                            scores.push(qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt());
+                        }
+                        for j in 0..=b {
+                            let kh = &kp[j * kv_dim + kvh * hd..j * kv_dim + (kvh + 1) * hd];
+                            scores.push(qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt());
+                        }
+                        let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
+                        let sum: f32 = exps.iter().sum();
+                        let out = &mut attn[b * q_dim + h * hd..b * q_dim + (h + 1) * hd];
+                        for (idx, c) in (ctx_lo..total_ctx).enumerate() {
+                            let wt = exps[idx] / sum;
+                            let vh = &cv[c * kv_dim + kvh * hd..c * kv_dim + (kvh + 1) * hd];
+                            for (o, &v) in out.iter_mut().zip(vh) { *o += wt * v; }
+                        }
+                        for j in 0..=b {
+                            let wt = exps[(total_ctx - ctx_lo) + j] / sum;
+                            let vh = &vp[j * kv_dim + kvh * hd..j * kv_dim + (kvh + 1) * hd];
+                            for (o, &v) in out.iter_mut().zip(vh) { *o += wt * v; }
+                        }
+                        let g = gate[b * nq + h];
+                        for o in out.iter_mut() { *o *= g; }
+                    }
+                }
+                let o = cpu_mm(&attn, &w.o_proj, q_dim);
+                for i in 0..x.len() { x[i] += o[i]; }
+                let n = cpu_norm(&x, &w.post_norm, eps);
+                let mut g = cpu_mm(&n, &w.gate, d);
+                let u = cpu_mm(&n, &w.up, d);
+                for (gv, uv) in g.iter_mut().zip(u) { *gv = (*gv / (1.0 + (-*gv).exp())) * uv; }
+                let down = cpu_mm(&g, &w.down, inter);
+                for i in 0..x.len() { x[i] += down[i]; }
+            }
+            let h_final = cpu_norm(&x[d..], &f_norm, eps);
+            let logits = cpu_mm(&h_final, &head_w, d);
+            let mut expected = Vec::new();
+            for p in 0..drafts_req {
+                let row = &logits[p * vocab..(p + 1) * vocab];
+                let mut best = 0usize;
+                for i in 1..vocab {
+                    if row[i] > row[best] { best = i; }
+                }
+                expected.push(best as u32);
+            }
+            assert_eq!(got, expected, "Laguna step {step} mismatch");
+        }
+        drop((sess, draft, target));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
 }

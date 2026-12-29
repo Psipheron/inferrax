@@ -18,6 +18,7 @@ typedef struct {
     uint32_t selector_rank;
     uint32_t selector_top_k;
     uint32_t causal;
+    uint32_t laguna;
     uint32_t weight_bits;
     uint32_t weight_format;
     uint32_t valid_vocab;
@@ -41,6 +42,7 @@ typedef struct {
     size_t gate_proj;
     size_t up_proj;
     size_t down_proj;
+    size_t g_proj;
     float ts_attn_kproj;
     float ts_mlp_kproj;
     float ts_q_proj;
@@ -50,6 +52,7 @@ typedef struct {
     float ts_gate_proj;
     float ts_up_proj;
     float ts_down_proj;
+    float ts_g_proj;
 } DFlash2LayerOffsets;
 
 typedef struct {
@@ -57,6 +60,7 @@ typedef struct {
     size_t hidden_norm;
     size_t final_norm;
     size_t selector_proj;
+    size_t aux_norms;
     float ts_fc;
     float ts_selector_proj;
     const DFlash2LayerOffsets *layers;
@@ -75,6 +79,7 @@ typedef struct {
     size_t off_hidden_norm;
     size_t off_final_norm;
     size_t off_selector_proj;
+    size_t off_aux_norms;
     float ts_fc;
     float ts_selector_proj;
     // Scratch buffer layout offsets
@@ -100,6 +105,8 @@ typedef struct {
     size_t s_topk_tiles;
     size_t s_topk_out;
     size_t s_invalid;
+    size_t s_gate;
+    size_t s_ctx_norm;
 }
 @end
 @implementation EmlxDFlash2
@@ -232,6 +239,7 @@ void *emlx_dflash2_create(void *linear_handle, DFlash2Config cfg,
         df->off_hidden_norm = layout.hidden_norm;
         df->off_final_norm = layout.final_norm;
         df->off_selector_proj = layout.selector_proj;
+        df->off_aux_norms = layout.aux_norms;
         df->ts_fc = layout.ts_fc;
         df->ts_selector_proj = layout.ts_selector_proj;
 
@@ -299,7 +307,9 @@ void *emlx_dflash2_create(void *linear_handle, DFlash2Config cfg,
             region(&cursor, maxM * cfg.selector_rank, sizeof(float), limit, &df->s_proj_out) &&
             region(&cursor, maxM * DFlashTopKTiles * 16, sizeof(DFlashTopKEntry), limit, &df->s_topk_tiles) &&
             region(&cursor, maxM * 16, sizeof(DFlashTopKEntry), limit, &df->s_topk_out) &&
-            region(&cursor, 1, sizeof(uint32_t), limit, &df->s_invalid);
+            region(&cursor, 1, sizeof(uint32_t), limit, &df->s_invalid) &&
+            region(&cursor, maxM * cfg.nq, sizeof(float), limit, &df->s_gate) &&
+            region(&cursor, ctxMax * cfg.hidden, sizeof(float), limit, &df->s_ctx_norm);
         if (!ok) {
             report(error, capacity, @"DFlash2 scratch layout overflow");
             return NULL;
@@ -865,6 +875,45 @@ static void encode_dflash_norm(EmlxLinear *linear, id<MTLComputeCommandEncoder> 
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 
+typedef struct {
+    uint32_t count, hidden, num_captures, out_f16;
+    float eps;
+} DFlashAuxNormShape;
+
+typedef struct {
+    uint32_t block_len, nq, hd, out_f16;
+} DFlashGateShape;
+
+static void encode_dflash_aux_norm(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc,
+                                   id<MTLBuffer> x_buf, size_t x_off,
+                                   id<MTLBuffer> w_buf, size_t w_off,
+                                   id<MTLBuffer> y_buf, size_t y_off,
+                                   uint32_t hidden, uint32_t captures, uint32_t count,
+                                   uint32_t out_f16, float eps) {
+    DFlashAuxNormShape s = {count, hidden, captures, out_f16, eps};
+    [enc setComputePipelineState:linear->pipelines[DFlashAuxNorm]];
+    [enc setBuffer:x_buf offset:x_off atIndex:0];
+    [enc setBuffer:w_buf offset:w_off atIndex:1];
+    [enc setBuffer:y_buf offset:y_off atIndex:2];
+    [enc setBytes:&s length:sizeof(s) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((size_t)captures * count, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void encode_dflash_gate(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc,
+                               id<MTLBuffer> out_buf, size_t out_off,
+                               id<MTLBuffer> gate_buf, size_t gate_off,
+                               uint32_t nq, uint32_t hd, uint32_t block_len,
+                               uint32_t out_f16) {
+    DFlashGateShape s = {block_len, nq, hd, out_f16};
+    [enc setComputePipelineState:linear->pipelines[DFlashGate]];
+    [enc setBuffer:out_buf offset:out_off atIndex:0];
+    [enc setBuffer:gate_buf offset:gate_off atIndex:1];
+    [enc setBytes:&s length:sizeof(s) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((size_t)block_len * nq, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
 // Ingest S_new target captured feature rows into the per-request KV ring cache
 // (without drafting). Batches all 8-row chunks into ONE single command buffer
 // and ONE wait via staging when the context fits in staging (typical prompts).
@@ -882,6 +931,9 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
         size_t layer_kv_bytes = (size_t)2 * c.ring_cap * c.nk * c.hd * sizeof(_Float16);
 
         uint32_t fc_f16 = (c.weight_bits == 4 || dflash_uses_quant_engine(c)) ? 1u : 0u;
+        uint32_t ctx_norm_f16 = dflash_uses_quant_engine(c) ? 1u : 0u;
+        if (c.laguna) fc_f16 = 0u;
+        uint32_t hidden_norm_f16 = c.laguna ? 0u : ctx_norm_f16;
         size_t in_row_bytes = fc_f16 ? (concat_dim * sizeof(_Float16)) : row_bytes;
         if (ensure_staging(linear, error, capacity) &&
             linear->staging.length >= in_row_bytes * (size_t)DFlashChunk) {
@@ -895,7 +947,7 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
                 for (int ci = 0; ci < 3; ++ci) {
                     uint32_t cc = MIN(cands[ci], ctx_count);
                     size_t hb = quant_align256((size_t)cc * c.hidden * sizeof(float));
-                    size_t nb = quant_align256((size_t)cc * c.hidden * sizeof(_Float16));
+                    size_t nb = quant_align256((size_t)cc * c.hidden * (c.laguna ? sizeof(float) : sizeof(_Float16)));
                     size_t kvs = quant_align256((size_t)cc * c.nk * c.hd * sizeof(float));
                     size_t kvt = (size_t)c.num_layers * 2u * kvs;
                     if (quant_align256((size_t)cc * in_row_bytes) + hb + nb + kvt <= linear->staging.length) {
@@ -966,13 +1018,18 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
                     report(error, capacity, @"Could not encode DFlash2 context ingest");
                     return false;
                 }
+                if (c.laguna) {
+                    encode_dflash_aux_norm(linear, enc, linear->staging, 0,
+                                           df->weights, df->off_aux_norms,
+                                           linear->staging, 0, c.hidden, c.num_captures, w_cnt, 0u, c.eps);
+                    dflash_barrier(enc, linear->staging);
+                }
                 id<MTLBuffer> mid_buf = use_big_chunk ? linear->staging : df->scratch;
                 size_t h_off = use_big_chunk ? big_h_off : df->s_h_ctx;
                 size_t n_off = use_big_chunk ? big_n_off : (dflash_uses_quant_engine(c) ? df->s_x_prep : df->s_h_ctx);
                 size_t ck_base = use_big_chunk ? big_ck_off : df->s_ck;
                 size_t cv_base = use_big_chunk ? big_cv_off : df->s_cv;
                 size_t ctx_kv_stride = use_big_chunk ? big_kv_stride : ((size_t)DFlashStepCtxMax * c.nk * c.hd * sizeof(float));
-                uint32_t ctx_norm_f16 = dflash_uses_quant_engine(c) ? 1u : 0u;
                 for (uint32_t done = 0; done < w_cnt; done += step_chunk) {
                     uint32_t chunk = MIN(w_cnt - done, step_chunk);
                     if (done) dflash_barrier(enc, mid_buf);
@@ -981,10 +1038,10 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
                                           mid_buf, h_off, (uint32_t)concat_dim, c.hidden, chunk, !use_big_chunk);
                     dflash_barrier(enc, mid_buf);
                     encode_dflash_norm(linear, enc, mid_buf, h_off, df->weights, df->off_hidden_norm,
-                                       mid_buf, n_off, c.hidden, chunk, ctx_norm_f16, c.eps);
+                                       mid_buf, n_off, c.hidden, chunk, hidden_norm_f16, c.eps);
                     dflash_barrier(enc, mid_buf);
                     bool fused_kv = false;
-                    if (!use_big_chunk && c.num_layers * 2 <= 12) {
+                    if (!c.laguna && !use_big_chunk && c.num_layers * 2 <= 12) {
                         size_t w_offs[12], y_offs[12];
                         uint32_t rows_arr[12];
                         float tscales[12];
@@ -1003,13 +1060,28 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
                                                        mid_buf, n_off, df->weights, mid_buf,
                                                        c.hidden, chunk, w_offs, y_offs, rows_arr, tscales, c.num_layers * 2);
                     }
-                    if (!fused_kv) {
+                    if (!c.laguna && !fused_kv) {
                         for (uint32_t l = 0; l < c.num_layers; ++l) {
                             DFlash2LayerOffsets lo = df->layers[l];
                             encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, mid_buf, n_off, df->weights, lo.k_proj, lo.ts_k_proj,
                                                   mid_buf, ck_base + l * ctx_kv_stride, c.hidden, c.nk * c.hd, chunk, false);
                             encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, mid_buf, n_off, df->weights, lo.v_proj, lo.ts_v_proj,
                                                   mid_buf, cv_base + l * ctx_kv_stride, c.hidden, c.nk * c.hd, chunk, false);
+                        }
+                    }
+                    if (c.laguna) {
+                        id<MTLBuffer> norm_buf = use_big_chunk ? linear->staging : df->scratch;
+                        size_t norm_off = use_big_chunk ? big_h_off : df->s_ctx_norm;
+                        for (uint32_t l = 0; l < c.num_layers; ++l) {
+                            DFlash2LayerOffsets lo = df->layers[l];
+                            encode_dflash_norm(linear, enc, mid_buf, n_off, df->weights, lo.input_norm,
+                                               norm_buf, norm_off, c.hidden, chunk, ctx_norm_f16, c.eps);
+                            dflash_barrier(enc, norm_buf);
+                            encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, norm_buf, norm_off, df->weights, lo.k_proj, lo.ts_k_proj,
+                                                  mid_buf, ck_base + l * ctx_kv_stride, c.hidden, c.nk * c.hd, chunk, false);
+                            encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, norm_buf, norm_off, df->weights, lo.v_proj, lo.ts_v_proj,
+                                                  mid_buf, cv_base + l * ctx_kv_stride, c.hidden, c.nk * c.hd, chunk, false);
+                            dflash_barrier(enc, norm_buf);
                         }
                     }
                     dflash_barrier(enc, mid_buf);
@@ -1058,17 +1130,36 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
                 report(error, capacity, @"Could not encode DFlash2 context ingest");
                 return false;
             }
-            encode_dflash_gemm(linear, df, enc, df->scratch, df->s_ctx_in, df->weights, df->off_fc, df->ts_fc,
+            if (c.laguna) {
+                encode_dflash_aux_norm(linear, enc, df->scratch, df->s_ctx_in,
+                                       df->weights, df->off_aux_norms,
+                                       df->scratch, df->s_ctx_in, c.hidden, c.num_captures, chunk, 0u, c.eps);
+                dflash_barrier(enc, df->scratch);
+            }
+            encode_dflash_gemm_ex(linear, df, enc, c.laguna ? fc_f16 : 0u,
+                             df->scratch, df->s_ctx_in, df->weights, df->off_fc, df->ts_fc,
                              df->scratch, df->s_h_ctx, (uint32_t)concat_dim, c.hidden, chunk, true);
             dflash_barrier(enc, df->scratch);
+            size_t fb_ctx_off = c.laguna ? df->s_x_prep : df->s_h_ctx;
             encode_dflash_norm(linear, enc, df->scratch, df->s_h_ctx, df->weights, df->off_hidden_norm,
-                               df->scratch, df->s_h_ctx, c.hidden, chunk, 0u, c.eps);
+                               df->scratch, fb_ctx_off, c.hidden, chunk, hidden_norm_f16, c.eps);
             dflash_barrier(enc, df->scratch);
             for (uint32_t l = 0; l < c.num_layers; ++l) {
                 DFlash2LayerOffsets lo = df->layers[l];
-                encode_dflash_gemm(linear, df, enc, df->scratch, df->s_h_ctx, df->weights, lo.k_proj, lo.ts_k_proj,
+                id<MTLBuffer> kv_src_buf = df->scratch;
+                size_t kv_src_off = fb_ctx_off;
+                if (c.laguna) {
+                    encode_dflash_norm(linear, enc, df->scratch, fb_ctx_off, df->weights, lo.input_norm,
+                                       df->scratch, df->s_ctx_norm, c.hidden, chunk, ctx_norm_f16, c.eps);
+                    dflash_barrier(enc, df->scratch);
+                    kv_src_off = df->s_ctx_norm;
+                }
+                uint32_t kv_x_f16 = c.laguna ? ctx_norm_f16 : 0u;
+                encode_dflash_gemm_ex(linear, df, enc, kv_x_f16,
+                                 kv_src_buf, kv_src_off, df->weights, lo.k_proj, lo.ts_k_proj,
                                  df->scratch, df->s_ck, c.hidden, c.nk * c.hd, chunk, false);
-                encode_dflash_gemm(linear, df, enc, df->scratch, df->s_h_ctx, df->weights, lo.v_proj, lo.ts_v_proj,
+                encode_dflash_gemm_ex(linear, df, enc, kv_x_f16,
+                                 kv_src_buf, kv_src_off, df->weights, lo.v_proj, lo.ts_v_proj,
                                  df->scratch, df->s_cv, c.hidden, c.nk * c.hd, chunk, false);
                 dflash_barrier(enc, df->scratch);
                 DFlashRopeShape rs = {chunk, c.nq, c.nk, c.hd, c.ring_cap, ctx_base + done, c.eps, c.theta};
@@ -1155,6 +1246,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
         uint8_t *sc = df->scratch.contents;
         *(uint32_t *)(sc + df->s_invalid) = 0;
         uint32_t fc_f16 = (c.weight_bits == 4 || dflash_uses_quant_engine(c)) ? 1u : 0u;
+        if (c.laguna) fc_f16 = 0u;
         if (ctx_count) {
             if (fc_f16) {
                 dflash_f32_to_f16((_Float16 *)(sc + df->s_ctx_in), ctx_raw, (size_t)ctx_count * concat_dim);
@@ -1195,13 +1287,20 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
             return false;
         }
         uint32_t ctx_norm_f16 = dflash_uses_quant_engine(c) ? 1u : 0u;
-        size_t ctx_norm_off = ctx_norm_f16 ? df->s_x_prep : df->s_h_ctx;
+        uint32_t hidden_norm_f16 = c.laguna ? 0u : ctx_norm_f16;
+        size_t ctx_norm_off = (c.laguna || ctx_norm_f16) ? df->s_x_prep : df->s_h_ctx;
         if (ctx_count) {
+            if (c.laguna) {
+                encode_dflash_aux_norm(linear, enc, df->scratch, df->s_ctx_in,
+                                       df->weights, df->off_aux_norms,
+                                       df->scratch, df->s_ctx_in, c.hidden, c.num_captures, ctx_count, 0u, c.eps);
+                dflash_barrier(enc, df->scratch);
+            }
             encode_dflash_gemm_ex(linear, df, enc, fc_f16, df->scratch, df->s_ctx_in, df->weights, df->off_fc, df->ts_fc,
                                   df->scratch, df->s_h_ctx, (uint32_t)concat_dim, c.hidden, ctx_count, ctx_count <= DFlashChunk);
             dflash_barrier(enc, df->scratch);
             encode_dflash_norm(linear, enc, df->scratch, df->s_h_ctx, df->weights, df->off_hidden_norm,
-                               df->scratch, ctx_norm_off, c.hidden, ctx_count, ctx_norm_f16, c.eps);
+                               df->scratch, ctx_norm_off, c.hidden, ctx_count, hidden_norm_f16, c.eps);
             dflash_barrier(enc, df->scratch);
         }
         if (dfp.csb) df_prof_stage(&dfp, cb, &enc, 1);
@@ -1216,7 +1315,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
                 (c.weight_format == QuantFmtMxFp8 || c.weight_format == QuantFmtNvFp8) &&
                 ctx_count >= 2u && (c.nk * c.hd) >= 512u;
             bool fused_kv = false;
-            if (!is_fp8_nax && c.num_layers * 2 <= 12) {
+            if (!c.laguna && !is_fp8_nax && c.num_layers * 2 <= 12) {
                 size_t w_offs[12], y_offs[12];
                 uint32_t rows_arr[12];
                 float tscales[12];
@@ -1235,13 +1334,26 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
                                                df->scratch, ctx_norm_off, df->weights, df->scratch,
                                                c.hidden, ctx_count, w_offs, y_offs, rows_arr, tscales, c.num_layers * 2);
             }
-            if (!fused_kv) {
+            if (!c.laguna && !fused_kv) {
                 for (uint32_t l = 0; l < c.num_layers; ++l) {
                     DFlash2LayerOffsets lo = df->layers[l];
                     encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, df->scratch, ctx_norm_off, df->weights, lo.k_proj, lo.ts_k_proj,
                                           df->scratch, df->s_ck + l * ctx_kv_stride, c.hidden, c.nk * c.hd, ctx_count, false);
                     encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, df->scratch, ctx_norm_off, df->weights, lo.v_proj, lo.ts_v_proj,
                                           df->scratch, df->s_cv + l * ctx_kv_stride, c.hidden, c.nk * c.hd, ctx_count, false);
+                }
+            }
+            if (c.laguna) {
+                for (uint32_t l = 0; l < c.num_layers; ++l) {
+                    DFlash2LayerOffsets lo = df->layers[l];
+                    encode_dflash_norm(linear, enc, df->scratch, ctx_norm_off, df->weights, lo.input_norm,
+                                       df->scratch, df->s_ctx_norm, c.hidden, ctx_count, ctx_norm_f16, c.eps);
+                    dflash_barrier(enc, df->scratch);
+                    encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, df->scratch, df->s_ctx_norm, df->weights, lo.k_proj, lo.ts_k_proj,
+                                          df->scratch, df->s_ck + l * ctx_kv_stride, c.hidden, c.nk * c.hd, ctx_count, false);
+                    encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, df->scratch, df->s_ctx_norm, df->weights, lo.v_proj, lo.ts_v_proj,
+                                          df->scratch, df->s_cv + l * ctx_kv_stride, c.hidden, c.nk * c.hd, ctx_count, false);
+                    dflash_barrier(enc, df->scratch);
                 }
             }
         }
@@ -1289,6 +1401,11 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
             }
             if (dfp.csb) df_prof_stage(&dfp, cb, &enc, 4);
             else dflash_barrier(enc, df->scratch);
+            if (c.laguna) {
+                encode_dflash_gemm_ex(linear, df, enc, quant_f16, df->scratch, df->s_x_prep,
+                                      df->weights, lo.g_proj, lo.ts_g_proj,
+                                      df->scratch, df->s_gate, c.hidden, c.nq, block_len, true);
+            }
 
             // Q/K/V projections on block: when using quant engine at M >= 4, run K+V (SIMT multi)
             // concurrently with Q (hardware NAX Split-K) so K+V hides behind Q (~35% faster!).
@@ -1395,6 +1512,11 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
             }
             if (dfp.csb) df_prof_stage(&dfp, cb, &enc, 6);
             else dflash_barrier(enc, df->scratch);
+            if (c.laguna) {
+                encode_dflash_gate(linear, enc, df->scratch, df->s_attn_out,
+                                   df->scratch, df->s_gate, c.nq, c.hd, block_len, attn_out_f16);
+                dflash_barrier(enc, df->scratch);
+            }
 
             // o_proj -> fused (attention_conv.finish + residual add + post_attention_layernorm)
             encode_dflash_gemm_ex(linear, df, enc, attn_out_f16, df->scratch, df->s_attn_out, df->weights, lo.o_proj, lo.ts_o_proj,
