@@ -269,7 +269,8 @@ impl<'a> Scheduler<'a> {
             .unwrap_or("");
         let supports_clone_live = matches!(
             model_type,
-            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" | "muse_glimmer" | "muse_glimmer_text"
+            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text"
+                | "muse_glimmer" | "muse_glimmer_text" | "laguna"
         ) || (model_type == "qwen4_moe_text" && decoder.can_verify());
         let vocab = decoder.vocab_size() as u32;
         let head = decoder.head().to_owned();

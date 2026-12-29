@@ -2,7 +2,7 @@ use crate::{
     Checkpoint,
     deepseek::{DeepSeek, DeepSeekPromptSnap},
     inkling2::{Inkling2, Inkling2PromptSnap},
-    laguna::Laguna,
+    laguna::{Laguna, LagunaPromptSnap},
     mistral5::{Mistral5, Mistral5PromptSnap},
     muse_glimmer::{MuseGlimmer, MuseGlimmerPromptSnap},
     qwen4::{Qwen4, Qwen4PromptSnap},
@@ -14,6 +14,7 @@ use std::sync::Arc;
 pub(crate) enum PromptSnapshot {
     DeepSeek(DeepSeekPromptSnap),
     Inkling2(Inkling2PromptSnap),
+    Laguna(LagunaPromptSnap),
     Mistral5(Mistral5PromptSnap),
     MuseGlimmer(MuseGlimmerPromptSnap),
     Qwen4(Qwen4PromptSnap),
@@ -48,6 +49,7 @@ impl PromptSnapshot {
         match self {
             Self::DeepSeek(s) => s.pos,
             Self::Inkling2(s) => s.pos,
+            Self::Laguna(s) => s.pos,
             Self::Mistral5(s) => s.pos,
             Self::MuseGlimmer(s) => s.pos,
             Self::Qwen4(s) => s.pos,
@@ -246,7 +248,7 @@ impl Decoder<'_> {
             State::MuseGlimmer(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::MuseGlimmer),
             State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
             State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
-            State::Laguna(_) => None,
+            State::Laguna(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Laguna),
         }
     }
 
@@ -395,7 +397,7 @@ impl Decoder<'_> {
             (State::MuseGlimmer(s), PromptSnapshot::MuseGlimmer(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
             (State::Qwen4(s), PromptSnapshot::Qwen4(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
             (State::Qwen35(s), PromptSnapshot::Qwen35(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
-            (State::Laguna(_), _) => false,
+            (State::Laguna(s), PromptSnapshot::Laguna(ls)) => s.restore_prompt_snapshot(self.checkpoint, ls),
             _ => false,
         };
         if ok {
@@ -416,7 +418,8 @@ impl Decoder<'_> {
             State::Inkling2(s) => State::Inkling2(s.clone_live(self.checkpoint, pos)?),
             State::MuseGlimmer(s) => State::MuseGlimmer(s.clone_live(self.checkpoint, pos)?),
             State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
-            State::Mistral5(_) | State::Qwen35(_) | State::Laguna(_) => return None,
+            State::Laguna(s) => State::Laguna(s.clone_live(self.checkpoint, pos)?),
+            State::Mistral5(_) | State::Qwen35(_) => return None,
         };
         Some(Self {
             checkpoint: self.checkpoint,

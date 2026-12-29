@@ -6,7 +6,7 @@
 //! OpsTape, and single-command-buffer prefill chunks.
 
 use crate::checkpoint::{Checkpoint, KvCacheMode};
-use crate::linear::{Linear, NativeProjection};
+use crate::linear::{BufferSnapshot, Linear, NativeProjection};
 use crate::ops::{
     OpsAttnParams, OpsBuffer, OpsLagunaKvParams, OpsMoeBucket, OpsMoeParams, OpsMoePlanePtr,
     OpsPostPreNormXhParams, OpsRouteParams, OpsTape,
@@ -504,6 +504,15 @@ fn build_laguna_experts(c: &Checkpoint, cfg: &LagunaConfig) -> Result<LagunaExpe
     Ok(LagunaExperts { planes, _bufs: bufs, slab_handles })
 }
 
+/// Rewind snapshot for Laguna prefix caching. Full-attention KV caches are
+/// position-indexed, so slots at positions <= `pos` are never mutated by later
+/// decode and need no copy. Sliding-window ring caches wrap and are copied.
+pub(crate) struct LagunaPromptSnap {
+    pub(crate) pos: usize,
+    sliding_caps: Vec<usize>,
+    bufs: Option<BufferSnapshot>,
+}
+
 impl Laguna {
     pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
         let cfg = LagunaConfig::from_checkpoint(c)?;
@@ -644,6 +653,80 @@ impl Laguna {
     pub(crate) fn vocab_size(&self) -> usize { self.cfg.vocab }
     pub(crate) fn context_limit(&self) -> usize { self.limit }
     pub(crate) fn set_context_limit(&mut self, limit: usize) { self.limit = limit.min(self.cfg.max_pos); }
+
+    pub(crate) fn snapshot_prompt(&self, c: &Checkpoint, pos: usize) -> Option<LagunaPromptSnap> {
+        let gpu = c.gpu().ok()?;
+        let mut sliding_caps = Vec::new();
+        let mut ptrs = Vec::new();
+        for kv in &self.kv {
+            if kv.is_sliding {
+                sliding_caps.push(kv.cap);
+                ptrs.push(kv.k.raw());
+                ptrs.push(kv.v.raw());
+            }
+        }
+        let bufs = if ptrs.is_empty() {
+            None
+        } else {
+            Some(gpu.clone_buffers(&ptrs)?)
+        };
+        Some(LagunaPromptSnap { pos, sliding_caps, bufs })
+    }
+
+    pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &LagunaPromptSnap) -> bool {
+        let Ok(gpu) = c.gpu() else { return false };
+        let mut ptrs = Vec::new();
+        let mut n = 0usize;
+        for kv in &self.kv {
+            if kv.is_sliding {
+                if snap.sliding_caps.get(n).copied() != Some(kv.cap) {
+                    return false;
+                }
+                n += 1;
+                ptrs.push(kv.k.raw());
+                ptrs.push(kv.v.raw());
+            }
+        }
+        if n != snap.sliding_caps.len() {
+            return false;
+        }
+        match &snap.bufs {
+            Some(bufs) => gpu.restore_buffers(bufs, &ptrs),
+            None => ptrs.is_empty(),
+        }
+    }
+
+    pub(crate) fn clone_live(&mut self, c: &Checkpoint, pos: usize) -> Option<Self> {
+        if pos == 0 {
+            return None;
+        }
+        let gpu = c.gpu().ok()?;
+        let mut cloned = Self::new(c).ok()?;
+        cloned.limit = self.limit;
+        for (dst, src) in cloned.kv.iter_mut().zip(&self.kv) {
+            if dst.cap < src.cap {
+                dst.ensure_cap(gpu, src.cap, 0).ok()?;
+            }
+            if dst.cap != src.cap {
+                return None;
+            }
+        }
+        let mut src_ptrs = Vec::with_capacity(self.kv.len() * 2);
+        let mut dst_ptrs = Vec::with_capacity(self.kv.len() * 2);
+        for kv in &self.kv {
+            src_ptrs.push(kv.k.raw());
+            src_ptrs.push(kv.v.raw());
+        }
+        for kv in &cloned.kv {
+            dst_ptrs.push(kv.k.raw());
+            dst_ptrs.push(kv.v.raw());
+        }
+        let bufs = gpu.clone_buffers(&src_ptrs)?;
+        if !gpu.restore_buffers(&bufs, &dst_ptrs) {
+            return None;
+        }
+        Some(cloned)
+    }
 
     fn attn_params(&self, layer: &LagunaLayer, cache: &KvCache, count: usize, base_pos: usize) -> OpsAttnParams {
         OpsAttnParams {
